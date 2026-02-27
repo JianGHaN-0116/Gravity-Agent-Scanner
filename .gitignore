@@ -1,0 +1,23 @@
+# Rust 编译产物
+gravity-scanner/target/
+
+# SQLite 数据库文件（运行时生成）
+*.db
+*.db-shm
+*.db-wal
+
+# 扫描结果数据（运行时生成）
+data/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# 临时文件
+*.tmp
+*.txt.tmp
+
+# 环境变量文件
+.env
