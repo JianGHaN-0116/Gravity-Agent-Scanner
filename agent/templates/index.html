@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>GravityAgent — IPv6 Intelligence</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0d1117;--surface:#161b22;--surface2:#21262d;--border:#30363d;
+  --accent:#1f6feb;--green:#238636;--warn:#d29922;--red:#da3633;
+  --text:#c9d1d9;--muted:#8b949e;--radius:8px;--sw:220px;
+}
+html,body{height:100%;font-family:"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:14px}
+#auth-overlay{position:fixed;inset:0;background:var(--bg);z-index:999;display:flex;align-items:center;justify-content:center;}
+.auth-card{width:400px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:36px;}
+.auth-card h1{font-size:22px;font-weight:700;color:#58a6ff;margin-bottom:4px}
+.auth-card .subtitle{font-size:12px;color:var(--muted);margin-bottom:28px}
+.auth-tabs{display:flex;margin-bottom:24px;border-bottom:1px solid var(--border)}
+.auth-tab{padding:8px 20px;cursor:pointer;font-size:13px;color:var(--muted);border-bottom:2px solid transparent;transition:.15s;}
+.auth-tab.active{color:#58a6ff;border-bottom-color:#58a6ff}
+.auth-form{display:none}.auth-form.active{display:block}
+#app{display:none;height:100vh;overflow:hidden;flex-direction:row}
+#app.ready{display:flex}
+.sidebar{width:var(--sw);min-width:var(--sw);background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;}
+.logo{padding:18px 18px 14px;border-bottom:1px solid var(--border)}
+.logo h1{font-size:16px;font-weight:700;color:#58a6ff}
+.logo p{font-size:11px;color:var(--muted);margin-top:2px}
+nav{flex:1;padding:8px 0;overflow-y:auto}
+.nav-item{display:flex;align-items:center;gap:9px;padding:9px 18px;cursor:pointer;border-left:3px solid transparent;color:var(--muted);font-size:13px;transition:.12s;}
+.nav-item:hover{background:rgba(255,255,255,.04);color:var(--text)}
+.nav-item.active{border-left-color:#58a6ff;background:rgba(88,166,255,.08);color:#58a6ff}
+.nav-badge{margin-left:auto;background:var(--red);color:#fff;font-size:10px;border-radius:10px;padding:1px 6px;min-width:18px;text-align:center;}
+.sidebar-bottom{padding:12px 16px;border-top:1px solid var(--border)}
+.user-info{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.avatar{width:32px;height:32px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;color:#fff;flex-shrink:0;}
+.avatar.admin-av{background:#6e40c9}
+.user-name{font-size:12.5px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.user-role{font-size:10px;color:var(--muted)}
+#scanner-badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:3px 9px;border-radius:20px;background:rgba(218,54,51,.15);color:#f85149;border:1px solid rgba(218,54,51,.3);}
+#scanner-badge.ok{background:rgba(35,134,54,.15);color:#3fb950;border-color:rgba(35,134,54,.3)}
+.dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.main{flex:1;overflow:hidden;display:flex;flex-direction:column}
+.page{display:none;flex:1;overflow:hidden;flex-direction:column}
+.page.active{display:flex}
+.ph{padding:15px 26px 12px;border-bottom:1px solid var(--border);background:var(--surface);flex-shrink:0}
+.ph h2{font-size:16px;font-weight:600}
+.ph p{font-size:11.5px;color:var(--muted);margin-top:2px}
+.pb{flex:1;overflow-y:auto;padding:22px 26px}
+.form-group{margin-bottom:14px}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
+input[type=text],input[type=password],input[type=url],select,textarea{width:100%;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 11px;outline:none;transition:border-color .15s;}
+input:focus,select:focus,textarea:focus{border-color:#58a6ff}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.btn{display:inline-flex;align-items:center;gap:5px;padding:7px 15px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid transparent;transition:.12s;}
+.btn-primary{background:var(--accent);color:#fff;border-color:#388bfd}.btn-primary:hover{background:#388bfd}
+.btn-success{background:var(--green);color:#fff;border-color:#2ea043}.btn-success:hover{background:#2ea043}
+.btn-outline{background:transparent;color:var(--text);border-color:var(--border)}.btn-outline:hover{background:rgba(255,255,255,.05)}
+.btn-danger{background:transparent;color:#f85149;border-color:rgba(248,81,73,.4)}.btn-danger:hover{background:rgba(248,81,73,.1)}
+.btn:disabled{opacity:.45;cursor:not-allowed;pointer-events:none}
+.btn-sm{padding:4px 10px;font-size:12px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px;margin-bottom:18px}
+.card-title{font-size:13px;font-weight:600;margin-bottom:14px;color:#e6edf3;display:flex;align-items:center;gap:7px}
+.alert{border-radius:6px;padding:9px 13px;font-size:12.5px;margin-bottom:14px;border:1px solid;display:flex;align-items:flex-start;gap:7px}
+.alert-info{background:rgba(31,111,235,.1);border-color:rgba(31,111,235,.3);color:#79c0ff}
+.alert-success{background:rgba(35,134,54,.1);border-color:rgba(35,134,54,.3);color:#3fb950}
+.alert-warn{background:rgba(210,153,34,.1);border-color:rgba(210,153,34,.3);color:#e3b341}
+.alert-error{background:rgba(218,54,51,.1);border-color:rgba(218,54,51,.3);color:#f85149}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.tbl th{background:var(--bg);color:var(--muted);font-weight:500;text-align:left;padding:7px 11px;border-bottom:1px solid var(--border)}
+.tbl td{padding:7px 11px;border-bottom:1px solid rgba(48,54,61,.5);vertical-align:middle}
+.tbl tr:last-child td{border-bottom:none}
+.tbl tr:hover td{background:rgba(255,255,255,.02)}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:12px;font-weight:500}
+.badge-green{background:rgba(35,134,54,.2);color:#3fb950}
+.badge-blue{background:rgba(31,111,235,.2);color:#79c0ff}
+.badge-yellow{background:rgba(210,153,34,.2);color:#e3b341}
+.badge-red{background:rgba(218,54,51,.2);color:#f85149}
+.badge-gray{background:rgba(139,148,158,.12);color:var(--muted)}
+.badge-purple{background:rgba(110,64,201,.2);color:#bc8cff}
+#page-chat{overflow:hidden}
+.chat-messages{flex:1;overflow-y:auto;padding:18px 24px;display:flex;flex-direction:column;gap:12px}
+.bubble{max-width:74%;padding:11px 15px;border-radius:var(--radius);line-height:1.65;font-size:13.5px}
+.bubble.user{align-self:flex-end;background:#1c3255;border-bottom-right-radius:2px}
+.bubble.ai{align-self:flex-start;background:var(--surface);border:1px solid var(--border);border-bottom-left-radius:2px}
+.bubble.sys{align-self:center;background:rgba(255,255,255,.04);font-size:11.5px;color:var(--muted);border-radius:20px;padding:4px 13px}
+.tool-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.tool-tag{font-size:11px;padding:2px 7px;border-radius:12px;background:rgba(31,111,235,.14);color:#79c0ff;border:1px solid rgba(31,111,235,.25)}
+.spinner-dots{display:flex;gap:4px;padding:11px 14px;align-self:flex-start}
+.spinner-dots span{width:6px;height:6px;border-radius:50%;background:var(--muted);animation:bounce .8s infinite}
+.spinner-dots span:nth-child(2){animation-delay:.15s}
+.spinner-dots span:nth-child(3){animation-delay:.3s}
+@keyframes bounce{0%,80%,100%{transform:scale(1);opacity:.6}40%{transform:scale(1.4);opacity:1}}
+.chat-foot{padding:12px 24px;border-top:1px solid var(--border);background:var(--surface);display:flex;gap:9px;align-items:flex-end;flex-shrink:0}
+#chat-input{flex:1;resize:none;max-height:110px;min-height:38px;overflow-y:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13.5px;padding:8px 11px;outline:none;line-height:1.5}
+#chat-input:focus{border-color:#58a6ff}
+.bubble code{background:rgba(255,255,255,.08);border-radius:3px;padding:1px 5px;font-family:monospace;font-size:12.5px}
+.bubble pre{background:rgba(0,0,0,.4);border:1px solid var(--border);border-radius:6px;padding:11px;overflow-x:auto;margin-top:7px}
+.bubble pre code{background:none;padding:0}
+.bubble strong{color:#e6edf3}
+.bubble ul,.bubble ol{padding-left:16px;margin-top:5px}
+.bubble li{margin-bottom:2px}
+.bubble p{margin-bottom:6px}
+.bubble h1,.bubble h2,.bubble h3,.bubble h4{color:#e6edf3;font-weight:700;margin:10px 0 5px}
+.bubble h1{font-size:17px}.bubble h2{font-size:15px}.bubble h3{font-size:14px}.bubble h4{font-size:13.5px}
+.bubble hr.md-hr{border:none;border-top:1px solid var(--border);margin:10px 0}
+.bubble table.md-table{border-collapse:collapse;width:100%;margin:8px 0;font-size:12.5px}
+.bubble table.md-table th{background:rgba(255,255,255,.06);color:#e6edf3;font-weight:600;text-align:left;padding:6px 10px;border:1px solid var(--border)}
+.bubble table.md-table td{padding:5px 10px;border:1px solid var(--border);vertical-align:top}
+.bubble table.md-table tr:nth-child(even) td{background:rgba(255,255,255,.025)}
+.bubble table.md-table td:first-child{color:var(--muted)}
+.drop-zone{border:2px dashed var(--border);border-radius:var(--radius);padding:30px 18px;text-align:center;cursor:pointer;transition:.2s;position:relative}
+.drop-zone:hover,.drop-zone.over{border-color:#58a6ff;background:rgba(88,166,255,.04)}
+.drop-zone input[type=file]{position:absolute;inset:0;opacity:0;cursor:pointer}
+.drop-icon{font-size:32px;margin-bottom:8px}
+.drop-text{color:var(--muted);font-size:12.5px}
+.drop-text strong{color:#58a6ff}
+.stat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:16px 0}
+.stat-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;text-align:center}
+.stat-card .val{font-size:28px;font-weight:700;line-height:1.1;margin-bottom:5px}
+.stat-card .lbl{font-size:11.5px;color:var(--muted)}
+.stat-blue .val{color:#79c0ff}.stat-green .val{color:#3fb950}.stat-gold .val{color:#d2a679}
+.prog-wrap{margin-top:12px}
+.prog-label{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:4px}
+.prog-bar{height:5px;background:var(--border);border-radius:3px;overflow:hidden}
+.prog-fill{height:100%;border-radius:3px;background:linear-gradient(90deg,#1f6feb,#58a6ff);transition:width .5s}
+.dl-link{display:inline-flex;align-items:center;gap:5px;margin-top:7px;padding:5px 11px;background:rgba(31,111,235,.12);border:1px solid rgba(31,111,235,.3);border-radius:6px;color:#79c0ff;font-size:12px;text-decoration:none;transition:.12s}
+.dl-link:hover{background:rgba(31,111,235,.22)}
+.toggle{position:relative;display:inline-block;width:36px;height:20px}
+.toggle input{opacity:0;width:0;height:0}
+.slider{position:absolute;inset:0;background:var(--border);border-radius:20px;cursor:pointer;transition:.2s}
+.slider::before{content:"";position:absolute;width:14px;height:14px;left:3px;top:3px;background:white;border-radius:50%;transition:.2s}
+input:checked+.slider{background:var(--accent)}
+input:checked+.slider::before{transform:translateX(16px)}
+.toggle-row{display:flex;align-items:center;justify-content:space-between}
+#files-fab{position:fixed;bottom:22px;right:26px;background:var(--accent);color:#fff;border:none;border-radius:50%;width:42px;height:42px;font-size:19px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.5);z-index:100;display:flex;align-items:center;justify-content:center;transition:.15s}
+#files-fab:hover{background:#388bfd}
+#files-panel{position:fixed;bottom:76px;right:26px;width:330px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:100;display:none;flex-direction:column;max-height:55vh}
+#files-panel.open{display:flex}
+.fp-head{padding:11px 14px;border-bottom:1px solid var(--border);font-size:12.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+.fp-body{overflow-y:auto;flex:1;padding:6px 0}
+.fp-item{display:flex;justify-content:space-between;align-items:center;padding:7px 14px;font-size:12px}
+.fp-item:hover{background:rgba(255,255,255,.03)}
+.fp-name{color:var(--text);word-break:break-all;flex:1;margin-right:6px}
+.fp-who{font-size:10.5px;color:var(--muted);margin:0 6px;white-space:nowrap}
+.fp-size{color:var(--muted);font-size:10.5px;margin-right:6px;white-space:nowrap}
+.fp-dl{color:#79c0ff;text-decoration:none;font-size:11.5px;white-space:nowrap}
+.fp-dl:hover{text-decoration:underline}
+.pending-item{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border)}
+.pending-item:last-child{border-bottom:none}
+.pending-info{flex:1}
+.pending-id{font-size:13px;font-weight:600;color:#e6edf3}
+.pending-meta{font-size:11px;color:var(--muted);margin-top:2px}
+.pri{font-size:11px;padding:1px 6px;border-radius:10px;font-weight:600}
+.pri-high{background:rgba(110,64,201,.2);color:#bc8cff;border:1px solid rgba(110,64,201,.3)}
+.pri-low{background:rgba(139,148,158,.1);color:var(--muted);border:1px solid var(--border)}
+::-webkit-scrollbar{width:5px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:#484f58}
+</style>
+</head>
+<body>
+<!-- ══ AUTH OVERLAY ══════════════════════════════════════════ -->
+<div id="auth-overlay">
+  <div class="auth-card">
+    <h1>⚡ GravityAgent</h1>
+    <p class="subtitle">IPv6 Intelligence Platform</p>
+    <div class="auth-tabs">
+      <div class="auth-tab active" onclick="switchAuthTab('login')">登 录</div>
+      <div class="auth-tab" onclick="switchAuthTab('register')">注 册</div>
+    </div>
+    <div id="auth-login" class="auth-form active">
+      <div id="login-alert"></div>
+      <div class="form-group"><label>用户名</label><input id="login-uid" type="text" placeholder="请输入用户名" /></div>
+      <div class="form-group"><label>密码</label><input id="login-pw" type="password" placeholder="请输入密码" /></div>
+      <button class="btn btn-primary" style="width:100%;margin-top:4px;justify-content:center" onclick="doLogin()">登 录</button>
+    </div>
+    <div id="auth-register" class="auth-form">
+      <div id="reg-alert"></div>
+      <div class="form-group"><label>用户名 <span style="color:var(--muted);font-size:11px">（3–32 位字母/数字）</span></label><input id="reg-uid" type="text" placeholder="将作为登录 ID" /></div>
+      <div class="form-group"><label>姓名</label><input id="reg-name" type="text" placeholder="真实姓名，将提交审核" /></div>
+      <div class="form-group"><label>密码 <span style="color:var(--muted);font-size:11px">（至少 6 位，SHA-256 加密存储）</span></label><input id="reg-pw" type="password" placeholder="至少 6 位" /></div>
+      <div class="form-group"><label>确认密码</label><input id="reg-pw2" type="password" placeholder="再次输入密码" /></div>
+      <button class="btn btn-success" style="width:100%;margin-top:4px;justify-content:center" onclick="doRegister()">提交注册申请</button>
+      <p style="font-size:11.5px;color:var(--muted);margin-top:12px;text-align:center">注册后需等待管理员审核通过方可登录</p>
+    </div>
+  </div>
+</div>
+
+<!-- ══ MAIN APP ═══════════════════════════════════════════════ -->
+<div id="app">
+  <aside class="sidebar">
+    <div class="logo"><h1>⚡ GravityAgent</h1><p>IPv6 Intelligence Platform</p></div>
+    <nav id="sidebar-nav">
+      <div class="nav-item active" data-page="chat"><span>💬</span> AI 对话</div>
+      <div class="nav-item" data-page="scan"><span>📡</span> 文件扫描</div>
+      <div class="nav-item" data-page="history"><span>📋</span> 历史批次</div>
+      <div class="nav-item" data-page="config"><span>⚙️</span> API 配置</div>
+      <div class="nav-item" data-page="password"><span>🔑</span> 修改密码</div>
+      <div class="nav-item admin-only" data-page="admin-pending" style="display:none"><span>🔔</span> 注册审核 <span class="nav-badge" id="pending-badge" style="display:none">0</span></div>
+      <div class="nav-item admin-only" data-page="admin-users" style="display:none"><span>👥</span> 用户管理</div>
+      <div class="nav-item admin-only" data-page="admin-queue" style="display:none"><span>📊</span> 扫描队列</div>
+      <div class="nav-item admin-only" data-page="admin-chatlogs" style="display:none"><span>💬</span> 对话记录</div>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="user-info">
+        <div class="avatar" id="sb-avatar">U</div>
+        <div><div class="user-name" id="sb-name">—</div><div class="user-role" id="sb-role">—</div></div>
+      </div>
+      <div id="scanner-badge"><span class="dot"></span><span id="scanner-status-text">检查中…</span></div>
+      <button class="btn btn-outline btn-sm" style="margin-top:8px;width:100%;justify-content:center" onclick="doLogout()">退出登录</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Chat -->
+    <section id="page-chat" class="page active">
+      <div class="ph"><h2>💬 AI 对话</h2><p>与 IPv6 Intelligence Agent 对话</p></div>
+      <div style="display:flex;flex-direction:column;flex:1;overflow:hidden">
+        <div class="chat-messages" id="chat-messages">
+          <div class="bubble sys">欢迎！可询问：<em>获取 Cloudflare 存活地址</em> 或 <em>扫描 2001:db8::/32</em></div>
+        </div>        <div class="chat-foot">
+          <textarea id="chat-input" placeholder="输入消息…（Shift+Enter 换行，Enter 发送）" rows="1"></textarea>
+          <button class="btn btn-primary" id="send-btn" onclick="sendChat()">发送</button>
+          <button class="btn btn-outline" onclick="resetChat()" title="清空对话">🗑</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Scan -->
+    <section id="page-scan" class="page">
+      <div class="ph"><h2>📡 文件扫描</h2><p>上传 IPv6 地址 / CIDR 前缀文本文件，提交 gravity-scanner 扫描</p></div>
+      <div class="pb">
+        <div class="card">
+          <div class="card-title">📁 上传地址文件</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+            <span style="font-size:12px;color:var(--muted)">大小限制：<span id="size-limit-hint" style="color:#e3b341">—</span></span>
+          </div>
+          <div class="drop-zone" id="drop-zone">
+            <input type="file" id="file-input" accept=".txt,.csv,.list,.text" />
+            <div class="drop-icon">📂</div>
+            <div class="drop-text">拖拽文件到这里，或 <strong>点击选择文件</strong><br>支持 .txt / .csv，每行一个 IPv6 地址或 CIDR 前缀</div>
+          </div>
+          <div id="file-info" style="display:none;margin-top:12px">
+            <div class="alert alert-info" style="margin:0"><span>📄</span><span id="file-info-text"></span></div>
+          </div>
+          <div style="margin-top:14px;display:flex;gap:9px;align-items:center">
+            <button class="btn btn-success" id="upload-btn" onclick="uploadFile()" disabled>🚀 提交扫描</button>
+            <span id="upload-status" style="font-size:12px;color:var(--muted)"></span>
+          </div>
+        </div>
+        <div id="scan-result-card" style="display:none">
+          <div class="card">
+            <div class="card-title">📊 扫描结果</div>
+            <div id="scan-alert"></div>
+            <div class="stat-grid">
+              <div class="stat-card stat-blue"><div class="val" id="st-total">—</div><div class="lbl">提交地址数</div></div>
+              <div class="stat-card stat-green"><div class="val" id="st-alive">—</div><div class="lbl">存活地址数</div></div>
+              <div class="stat-card stat-gold"><div class="val" id="st-rate">—</div><div class="lbl">命中率</div></div>
+            </div>
+            <div class="prog-wrap">
+              <div class="prog-label"><span>扫描进度</span><span id="prog-txt">0%</span></div>
+              <div class="prog-bar"><div class="prog-fill" id="prog-fill" style="width:0"></div></div>
+            </div>
+            <div style="margin-top:11px;display:flex;gap:9px;align-items:center">
+              <span id="batch-status-label" style="font-size:12px;color:var(--muted)"></span>
+              <button class="btn btn-outline btn-sm" onclick="refreshStatus()" style="margin-left:auto">🔄 刷新</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- History -->
+    <section id="page-history" class="page">
+      <div class="ph"><h2>📋 历史批次</h2><p>您提交的全部扫描记录</p></div>
+      <div class="pb">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+          <button class="btn btn-outline btn-sm" onclick="loadHistory()">🔄 刷新</button>
+        </div>
+        <div class="card" style="padding:0;overflow:hidden">
+          <table class="tbl" id="history-tbl">
+            <thead><tr><th>批次 ID</th><th>名称</th><th>状态</th><th class="col-submitter admin-only" style="display:none">提交者</th><th>提交</th><th>已扫</th><th>存活</th><th>命中率</th><th>时间</th><th>操作</th></tr></thead>
+            <tbody id="history-body"><tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Config -->
+    <section id="page-config" class="page">
+      <div class="ph"><h2>⚙️ API 配置</h2><p>每个用户独立配置 LLM 接口、Scanner 地址及代理</p></div>
+      <div class="pb">
+        <div id="config-alert"></div>
+        <div class="card">
+          <div class="card-title">🤖 LLM 接口</div>
+          <div class="row2">
+            <div class="form-group"><label>API Base URL</label><input type="url" id="cfg-base" /></div>
+            <div class="form-group"><label>Model Name</label><input type="text" id="cfg-model" /></div>
+          </div>
+          <div class="form-group">
+            <label>API Key <span style="font-size:11px;color:var(--muted)">(留空则保持不变)</span></label>
+            <input type="password" id="cfg-key" placeholder="sk-…" autocomplete="new-password" />
+            <div style="font-size:11px;color:var(--muted);margin-top:3px" id="cfg-key-preview"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">📡 Scanner</div>
+          <div class="form-group"><label>Scanner API 地址</label><input type="url" id="cfg-scanner" /></div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <button class="btn btn-outline btn-sm" onclick="testScanner()">🔍 测试连通性</button>
+            <span id="scanner-test-result" style="font-size:12px"></span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">🌐 代理</div>
+          <div class="row2">
+            <div class="form-group"><label>代理地址</label><input type="url" id="cfg-proxy" /></div>
+            <div class="form-group" style="display:flex;flex-direction:column;justify-content:flex-end">
+              <div class="toggle-row">
+                <label style="margin:0;color:var(--text)">启用代理</label>
+                <label class="toggle"><input type="checkbox" id="cfg-proxy-en" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px">
+          <button class="btn btn-success" onclick="saveConfig()">💾 保存配置</button>
+          <button class="btn btn-outline" onclick="loadConfig()">↩ 恢复</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Change Password -->
+    <section id="page-password" class="page">
+      <div class="ph"><h2>🔑 修改密码</h2><p>密码采用 SHA-256 加密存储</p></div>
+      <div class="pb">
+        <div class="card" style="max-width:420px">
+          <div id="pw-alert"></div>
+          <div class="form-group"><label>原密码</label><input type="password" id="pw-old" /></div>
+          <div class="form-group"><label>新密码（至少 6 位）</label><input type="password" id="pw-new" /></div>
+          <div class="form-group"><label>确认新密码</label><input type="password" id="pw-new2" /></div>
+          <button class="btn btn-primary" onclick="changePassword()">确认修改</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Admin: Pending -->
+    <section id="page-admin-pending" class="page">
+      <div class="ph"><h2>🔔 注册审核</h2><p>审核用户注册申请，包含用户提交的 ID 和姓名</p></div>
+      <div class="pb">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+          <button class="btn btn-outline btn-sm" onclick="loadPending()">🔄 刷新</button>
+        </div>
+        <div class="card"><div id="pending-list"><div style="color:var(--muted);font-size:13px">加载中…</div></div></div>
+      </div>
+    </section>
+
+    <!-- Admin: Users -->
+    <section id="page-admin-users" class="page">
+      <div class="ph"><h2>👥 用户管理</h2><p>查看所有用户，可启用 / 禁用账号</p></div>
+      <div class="pb">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+          <button class="btn btn-outline btn-sm" onclick="loadUsers()">🔄 刷新</button>
+        </div>
+        <div class="card" style="padding:0;overflow:hidden">
+          <table class="tbl">
+            <thead><tr><th>用户 ID</th><th>姓名</th><th>角色</th><th>状态</th><th>注册时间</th><th>操作</th></tr></thead>
+            <tbody id="users-body"><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Admin: Queue -->
+    <section id="page-admin-queue" class="page">
+      <div class="ph"><h2>📊 扫描队列</h2><p>实时查看所有用户的扫描任务及优先级（管理员任务优先执行）</p></div>
+      <div class="pb">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+          <button class="btn btn-outline btn-sm" onclick="loadQueue()">🔄 刷新</button>
+        </div>
+        <div class="card" style="padding:0;overflow:hidden">
+          <table class="tbl">
+            <thead><tr><th>Token</th><th>用户</th><th>优先级</th><th>状态</th><th>提交数</th><th>批次 ID</th><th>时间</th></tr></thead>
+            <tbody id="queue-body"><tr><td colspan="7" style="text-align:center;color:var(--muted);padding:20px">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Admin: Chat Logs -->
+    <section id="page-admin-chatlogs" class="page">
+      <div class="ph"><h2>💬 对话记录</h2><p>查看并下载各用户的历史对话，可按时间区间筛选</p></div>
+      <div class="pb">
+        <div class="card">
+          <div class="card-title">🔍 筛选条件</div>
+          <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end">
+            <div class="form-group" style="min-width:180px;margin:0">
+              <label>用户</label>
+              <select id="cl-user-sel" onchange="clLoadPreview()">
+                <option value="">— 请选择 —</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin:0">
+              <label>开始日期</label>
+              <input type="date" id="cl-start" style="width:150px" onchange="clLoadPreview()" />
+            </div>
+            <div class="form-group" style="margin:0">
+              <label>结束日期</label>
+              <input type="date" id="cl-end" style="width:150px" onchange="clLoadPreview()" />
+            </div>
+            <button class="btn btn-outline btn-sm" onclick="clClearDates()" style="margin-bottom:1px">清除日期</button>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:9px;align-items:center">
+            <button class="btn btn-primary" id="cl-dl-btn" onclick="clDownload()" disabled>⬇ 下载对话记录</button>
+            <span id="cl-count-label" style="font-size:12px;color:var(--muted)"></span>
+          </div>
+        </div>
+        <div class="card" style="padding:0;overflow:hidden" id="cl-preview-card">
+          <div style="padding:10px 14px;border-bottom:1px solid var(--border);font-size:12.5px;font-weight:600;color:#e6edf3;display:flex;justify-content:space-between;align-items:center">
+            <span>对话预览</span>
+            <span id="cl-preview-hint" style="font-size:11px;color:var(--muted);font-weight:400"></span>
+          </div>
+          <div id="cl-preview-body" style="padding:18px 22px;display:flex;flex-direction:column;gap:12px;max-height:60vh;overflow-y:auto">
+            <div style="text-align:center;color:var(--muted);font-size:12.5px;padding:24px 0">请先选择用户</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Files FAB -->
+<button id="files-fab" title="结果文件" onclick="toggleFilesPanel()" style="display:none">📥</button>
+<div id="files-panel">
+  <div class="fp-head">
+    <span>📥 结果文件</span>
+    <button class="btn btn-outline btn-sm" onclick="loadFiles()">刷新</button>
+  </div>
+  <div class="fp-body" id="fp-body"><div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">加载中…</div></div>
+</div>
+
+<script>
+let _me = null;
+
+// ── Auth ──────────────────────────────────────────────────
+function switchAuthTab(tab) {
+  document.querySelectorAll('.auth-tab').forEach((t,i)=>t.classList.toggle('active',(i===0&&tab==='login')||(i===1&&tab==='register')));
+  document.getElementById('auth-login').classList.toggle('active',tab==='login');
+  document.getElementById('auth-register').classList.toggle('active',tab==='register');
+}
+function showAuthAlert(id,type,msg){document.getElementById(id).innerHTML=`<div class="alert alert-${type}">${msg}</div>`;}
+
+async function doLogin(){
+  const uid=document.getElementById('login-uid').value.trim();
+  const pw=document.getElementById('login-pw').value;
+  if(!uid||!pw)return showAuthAlert('login-alert','warn','请填写用户名和密码');
+  const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:uid,password:pw})});
+  const d=await r.json();
+  if(!r.ok)return showAuthAlert('login-alert','error',d.error||'登录失败');
+  _me=d; bootApp();
+}
+
+async function doRegister(){
+  const uid=document.getElementById('reg-uid').value.trim();
+  const name=document.getElementById('reg-name').value.trim();
+  const pw=document.getElementById('reg-pw').value;
+  const pw2=document.getElementById('reg-pw2').value;
+  if(!uid||!name||!pw)return showAuthAlert('reg-alert','warn','请完整填写所有字段');
+  if(pw!==pw2)return showAuthAlert('reg-alert','warn','两次密码不一致');
+  const r=await fetch('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:uid,name,password:pw})});
+  const d=await r.json();
+  if(!r.ok)return showAuthAlert('reg-alert','error',d.error||'提交失败');
+  showAuthAlert('reg-alert','success','✅ 注册申请已提交，请等待管理员审核后再登录');
+  ['reg-uid','reg-name','reg-pw','reg-pw2'].forEach(id=>document.getElementById(id).value='');
+}
+
+async function doLogout(){
+  await fetch('/api/auth/logout',{method:'POST'});
+  _me=null;
+  document.getElementById('app').classList.remove('ready');
+  document.getElementById('auth-overlay').style.display='flex';
+  document.getElementById('files-fab').style.display='none';
+  document.getElementById('files-panel').classList.remove('open');
+}
+
+async function checkMe(){
+  try{const r=await fetch('/api/auth/me');if(!r.ok)return false;_me=await r.json();return true;}
+  catch{return false;}
+}
+
+// ── Boot ──────────────────────────────────────────────────
+function bootApp(){
+  document.getElementById('sb-name').textContent=_me.name;
+  document.getElementById('sb-role').textContent=_me.role==='admin'?'管理员':'普通用户';
+  const av=document.getElementById('sb-avatar');
+  av.textContent=(_me.name||'U')[0].toUpperCase();
+  av.className='avatar'+(_me.role==='admin'?' admin-av':'');
+  const isAdmin=_me.role==='admin';
+  document.querySelectorAll('.admin-only').forEach(el=>el.style.display=isAdmin?'':'none');
+  document.getElementById('auth-overlay').style.display='none';
+  document.getElementById('app').classList.add('ready');
+  document.getElementById('files-fab').style.display='flex';
+  // 显示文件大小限制提示
+  const limitEl=document.getElementById('size-limit-hint');
+  if(limitEl)limitEl.textContent=isAdmin?'管理员：10 GB':'普通用户：500 MB';
+  if(isAdmin)pollPendingCount();
+  checkScanner();
+  setInterval(checkScanner,15000);
+  if(isAdmin)setInterval(pollPendingCount,30000);
+  loadChatHistory();
+}
+
+// ── Navigation ────────────────────────────────────────────
+document.querySelectorAll('.nav-item[data-page]').forEach(el=>{
+  el.addEventListener('click',()=>{
+    document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
+    document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+    el.classList.add('active');
+    document.getElementById('page-'+el.dataset.page).classList.add('active');
+    const p=el.dataset.page;
+    if(p==='history')loadHistory();
+    if(p==='config')loadConfig();
+    if(p==='admin-pending')loadPending();
+    if(p==='admin-users')loadUsers();
+    if(p==='admin-queue')loadQueue();
+    if(p==='admin-chatlogs')loadChatLogUsers();
+  });
+});
+
+// ── Scanner health ────────────────────────────────────────
+async function checkScanner(){
+  const badge=document.getElementById('scanner-badge');
+  const text=document.getElementById('scanner-status-text');
+  try{const d=await(await fetch('/api/scanner/health')).json();
+    const ok=d.status==='ok';badge.classList.toggle('ok',ok);
+    text.textContent=ok?'Scanner 在线':'Scanner 离线';
+  }catch{badge.classList.remove('ok');text.textContent='Scanner 离线';}
+}
+
+// ── Chat ──────────────────────────────────────────────────
+const chatMsgs=document.getElementById('chat-messages');
+const chatInput=document.getElementById('chat-input');
+let chatBusy=false;
+chatInput.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChat();}});
+chatInput.addEventListener('input',function(){this.style.height='auto';this.style.height=Math.min(this.scrollHeight,110)+'px';});
+
+function appendBubble(role,html,tools){
+  const div=document.createElement('div');div.className='bubble '+role;div.innerHTML=html;
+  if(tools&&tools.length){const row=document.createElement('div');row.className='tool-tags';
+    tools.forEach(t=>{const s=document.createElement('span');s.className='tool-tag';s.textContent='⚡ '+t;row.appendChild(s);});div.appendChild(row);}
+  chatMsgs.appendChild(div);chatMsgs.scrollTop=chatMsgs.scrollHeight;return div;
+}
+function appendSpinner(){
+  const d=document.createElement('div');d.className='spinner-dots';
+  d.innerHTML='<span></span><span></span><span></span>';
+  chatMsgs.appendChild(d);chatMsgs.scrollTop=chatMsgs.scrollHeight;return d;
+}
+function _esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function _inline(t){
+  let s=_esc(t)
+    .replace(/`([^`]+)`/g,'<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
+    .replace(/\*([^*]+)\*/g,'<em>$1</em>')
+    .replace(/~~(.+?)~~/g,'<del>$1</del>');
+  s=s.replace(/((?:\/[\w.\-]+)+\.(?:txt|csv|json|list))/g,(m)=>{
+    const enc=encodeURIComponent(m),name=m.split('/').pop();
+    return `${m} <a class="dl-link" href="/api/download?path=${enc}" download>⬇ ${name}</a>`;
+  });
+  return s;
+}
+function _tableRow(line){
+  return line.split('|').slice(1,-1).map(s=>s.trim());
+}
+function mdLite(t){
+  const lines=t.split('\n');
+  let html='',i=0;
+  while(i<lines.length){
+    const line=lines[i];
+    // fenced code block
+    if(line.startsWith('```')){
+      const lang=line.slice(3).trim();
+      let code='';
+      i++;
+      while(i<lines.length&&!lines[i].startsWith('```')){code+=lines[i]+'\n';i++;}
+      html+=`<pre><code>${_esc(code.trimEnd())}</code></pre>`;
+      i++;continue;
+    }
+    // table
+    if(line.includes('|')&&i+1<lines.length&&/^\|[-:| ]+\|/.test(lines[i+1])){
+      const headers=_tableRow(line);
+      i+=2;
+      let th='<thead><tr>'+headers.map(h=>`<th>${_inline(h)}</th>`).join('')+'</tr></thead>';
+      let tb='<tbody>';
+      while(i<lines.length&&lines[i].trim().startsWith('|')){
+        const cells=_tableRow(lines[i]);
+        tb+='<tr>'+cells.map(c=>`<td>${_inline(c)}</td>`).join('')+'</tr>';
+        i++;
+      }
+      tb+='</tbody>';
+      html+=`<table class="md-table">${th}${tb}</table>`;continue;
+    }
+    // headings
+    const hm=line.match(/^(#{1,4})\s+(.+)/);
+    if(hm){const lv=hm[1].length;html+=`<h${lv}>${_inline(hm[2])}</h${lv}>`;i++;continue;}
+    // hr
+    if(/^(-{3,}|\*{3,})$/.test(line.trim())){html+='<hr class="md-hr">';i++;continue;}
+    // unordered list
+    if(/^[-*+]\s/.test(line)){
+      html+='<ul>';
+      while(i<lines.length&&/^[-*+]\s/.test(lines[i])){
+        html+=`<li>${_inline(lines[i].replace(/^[-*+]\s+/,''))}</li>`;i++;
+      }
+      html+='</ul>';continue;
+    }
+    // ordered list
+    if(/^\d+\.\s/.test(line)){
+      html+='<ol>';
+      while(i<lines.length&&/^\d+\.\s/.test(lines[i])){
+        html+=`<li>${_inline(lines[i].replace(/^\d+\.\s+/,''))}</li>`;i++;
+      }
+      html+='</ol>';continue;
+    }
+    // blank line
+    if(line.trim()===''){html+='<br>';i++;continue;}
+    // paragraph
+    html+=`<p>${_inline(line)}</p>`;i++;
+  }
+  return html;
+}
+
+async function sendChat(){
+  if(chatBusy)return;
+  const msg=chatInput.value.trim();if(!msg)return;
+  chatBusy=true;document.getElementById('send-btn').disabled=true;
+  chatInput.value='';chatInput.style.height='auto';
+  appendBubble('user',mdLite(msg));const sp=appendSpinner();
+  try{
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg})});
+    const d=await r.json();sp.remove();
+    if(d.error)appendBubble('ai','<span style="color:#f85149">⚠ '+mdLite(d.error)+'</span>');
+    else appendBubble('ai',mdLite(d.reply||'（无回复）'),d.tool_calls);
+    if(document.getElementById('files-panel').classList.contains('open'))loadFiles();
+  }catch(e){sp.remove();appendBubble('ai','<span style="color:#f85149">⚠ 请求失败</span>');}
+  chatBusy=false;document.getElementById('send-btn').disabled=false;chatInput.focus();
+}
+async function resetChat(){
+  if(!confirm('确认清空当前对话？'))return;
+  await fetch('/api/chat/reset',{method:'POST'});
+  chatMsgs.innerHTML='';appendBubble('sys','对话已重置');
+}
+
+async function loadChatHistory(){
+  try{
+    const rows=await(await fetch('/api/chat/history')).json();
+    if(!Array.isArray(rows)||!rows.length)return;
+    // 清除默认欢迎气泡，替换为历史记录
+    chatMsgs.innerHTML='';
+    appendBubble('sys',`已恢复 ${rows.length} 条历史对话`);
+    rows.forEach(r=>{
+      if(r.role==='human')appendBubble('user',mdLite(r.content));
+      else if(r.role==='ai')appendBubble('ai',mdLite(r.content||'（无回复）'),r.tool_calls||[]);
+    });
+  }catch(e){console.warn('加载历史对话失败:',e);}
+}
+
+// ── File Upload / Scan ────────────────────────────────────
+let selFile=null,curToken=null,curBatchId=null,pollIv=null;
+const dropZone=document.getElementById('drop-zone');
+const fileInput=document.getElementById('file-input');
+const uploadBtn=document.getElementById('upload-btn');
+dropZone.addEventListener('dragover',e=>{e.preventDefault();dropZone.classList.add('over');});
+dropZone.addEventListener('dragleave',()=>dropZone.classList.remove('over'));
+dropZone.addEventListener('drop',e=>{e.preventDefault();dropZone.classList.remove('over');if(e.dataTransfer.files.length)handleFile(e.dataTransfer.files[0]);});
+fileInput.addEventListener('change',()=>{if(fileInput.files.length)handleFile(fileInput.files[0]);});
+
+function handleFile(f){
+  const maxMB=(_me&&_me.role==='admin')?10*1024:500;
+  if(f.size>maxMB*1024*1024){
+    document.getElementById('file-info').style.display='block';
+    document.getElementById('file-info-text').textContent=`❌ 文件过大（${(f.size/1024/1024).toFixed(1)} MB），超出 ${maxMB>=10240?'10 GB':'500 MB'} 限制`;
+    uploadBtn.disabled=true;selFile=null;return;
+  }
+  selFile=f;document.getElementById('file-info').style.display='block';
+  document.getElementById('file-info-text').textContent=`已选择：${f.name}（${(f.size/1024).toFixed(1)} KB）`;
+  uploadBtn.disabled=false;document.getElementById('upload-status').textContent='';
+}
+async function uploadFile(){
+  if(!selFile)return;uploadBtn.disabled=true;
+  document.getElementById('upload-status').textContent='上传中…';
+  document.getElementById('scan-result-card').style.display='none';
+  if(pollIv){clearInterval(pollIv);pollIv=null;}
+  const form=new FormData();form.append('file',selFile);
+  try{
+    const r=await fetch('/api/scan/upload',{method:'POST',body:form});
+    const d=await r.json();
+    if(d.error){setScanAlert('error','❌ '+d.error);document.getElementById('scan-result-card').style.display='block';uploadBtn.disabled=false;return;}
+    curToken=d.queue_token;
+    const priHtml=d.priority>=100?'<span class="pri pri-high">高优先级</span>':'<span class="pri pri-low">标准优先级</span>';
+    document.getElementById('upload-status').innerHTML='已入队 '+priHtml;
+    document.getElementById('st-total').textContent=(d.submitted_count||0).toLocaleString();
+    document.getElementById('scan-result-card').style.display='block';
+    document.getElementById('scan-alert').innerHTML='';
+    if(d.expand_notes&&d.expand_notes.length)setScanAlert('info','📌 '+d.expand_notes.join('；'));
+    const tokenIv=setInterval(async()=>{
+      try{const tr=await fetch(`/api/scan/queue/${curToken}`);const td=await tr.json();
+        if(td.batch_id){clearInterval(tokenIv);curBatchId=td.batch_id;pollStatus();pollIv=setInterval(pollStatus,3000);}
+        if(td.status==='failed'){clearInterval(tokenIv);setScanAlert('error','❌ 扫描提交失败');}
+      }catch{}
+    },1500);
+  }catch(e){document.getElementById('upload-status').textContent='上传失败';setScanAlert('error','❌ 网络错误');document.getElementById('scan-result-card').style.display='block';uploadBtn.disabled=false;}
+}
+function setScanAlert(type,msg){document.getElementById('scan-alert').innerHTML=`<div class="alert alert-${type}">${msg}</div>`;}
+async function pollStatus(){const d=await refreshStatus(true);if(!d)return;if(d.status==='completed'||d.status==='failed'){clearInterval(pollIv);pollIv=null;}}
+async function refreshStatus(silent){
+  if(!curBatchId)return null;
+  try{
+    const r=await fetch(`/api/scan/status/${curBatchId}`);const d=await r.json();if(d.error)return null;
+    document.getElementById('st-alive').textContent=(d.alive_targets||0).toLocaleString();
+    document.getElementById('st-rate').textContent=(d.hit_rate||0).toFixed(2)+'%';
+    document.getElementById('st-total').textContent=(d.total_targets||0).toLocaleString();
+    const pg=d.progress||0;document.getElementById('prog-fill').style.width=pg+'%';document.getElementById('prog-txt').textContent=pg.toFixed(1)+'%';
+    const st={completed:'✅ 扫描完成',running:'🔄 扫描中',pending:'⏳ 等待中',failed:'❌ 失败'};
+    document.getElementById('batch-status-label').textContent=(st[d.status]||d.status)+(d.created_at?'  ·  '+d.created_at:'');
+    if(!silent&&d.status==='completed')setScanAlert('success',`✅ 扫描完成！存活 ${d.alive_targets.toLocaleString()} 个，命中率 ${d.hit_rate}%`);
+    return d;
+  }catch{return null;}
+}
+
+// ── History ───────────────────────────────────────────────
+async function loadHistory(){
+  const tbody=document.getElementById('history-body');
+  const isAdmin=_me&&_me.role==='admin';
+  const cols=isAdmin?10:9;
+  tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:18px">加载中…</td></tr>`;
+  // 管理员显示"提交者"列
+  document.querySelectorAll('#history-tbl .col-submitter').forEach(el=>el.style.display=isAdmin?'':'none');
+  try{
+    const rows=await(await fetch('/api/scan/batches')).json();
+    if(!rows.length){tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:18px">暂无记录</td></tr>`;return;}
+    const sc2={completed:'badge-green',running:'badge-blue',pending:'badge-yellow',failed:'badge-red'};
+    tbody.innerHTML=rows.map(b=>{
+      const sc=b.status||'unknown';
+      const submitterCell=isAdmin
+        ?`<td style="font-size:11.5px">${b.submitted_name||b.submitted_by||'<span style="color:var(--muted)">未知</span>'}</td>`
+        :'';
+      const canDownload=(b.alive_targets||0)>0;
+      const dlBtn=canDownload
+        ?`<a class="btn btn-outline btn-sm" href="/api/scan/batch/${b.id}/download" download title="下载存活 IP 列表">⬇ 存活IP</a>`
+        :`<span style="font-size:11.5px;color:var(--muted)">—</span>`;
+      return `<tr>
+        <td style="font-family:monospace;font-size:11.5px" title="${b.id}">${b.id.substring(0,12)}…</td>
+        <td>${b.name||'—'}</td><td><span class="badge ${sc2[sc]||'badge-gray'}">${sc}</span></td>
+        ${submitterCell}
+        <td>${(b.total_targets||0).toLocaleString()}</td><td>${(b.scanned_targets||0).toLocaleString()}</td>
+        <td style="color:#3fb950;font-weight:600">${(b.alive_targets||0).toLocaleString()}</td>
+        <td style="color:#d2a679">${typeof b.hit_rate==='number'?b.hit_rate.toFixed(2)+'%':'—'}</td>
+        <td style="font-size:11.5px;color:var(--muted)">${b.created_at||'—'}</td>
+        <td>${dlBtn}</td></tr>`;
+    }).join('');
+  }catch(e){tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:#f85149;padding:18px">加载失败: ${e}</td></tr>`;}
+}
+
+// ── Config ────────────────────────────────────────────────
+async function loadConfig(){
+  try{const d=await(await fetch('/api/config')).json();
+    document.getElementById('cfg-base').value=d.llm_base_url||'';
+    document.getElementById('cfg-model').value=d.llm_model||'';
+    document.getElementById('cfg-key').value='';
+    document.getElementById('cfg-key-preview').textContent=d.llm_api_key_display?'当前: '+d.llm_api_key_display:'';
+    document.getElementById('cfg-scanner').value=d.scanner_api||'';
+    document.getElementById('cfg-proxy').value=d.proxy_url||'';
+    document.getElementById('cfg-proxy-en').checked=!!d.enable_proxy;
+  }catch(e){showCfgAlert('error','加载失败: '+e);}
+}
+async function saveConfig(){
+  const p={llm_base_url:document.getElementById('cfg-base').value.trim(),
+    llm_model:document.getElementById('cfg-model').value.trim(),
+    scanner_api:document.getElementById('cfg-scanner').value.trim(),
+    proxy_url:document.getElementById('cfg-proxy').value.trim(),
+    enable_proxy:document.getElementById('cfg-proxy-en').checked};
+  const k=document.getElementById('cfg-key').value.trim();if(k)p.llm_api_key=k;
+  try{const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});
+    const d=await r.json();showCfgAlert(d.status==='ok'?'success':'error',d.message||d.error||'保存完成');loadConfig();checkScanner();
+  }catch(e){showCfgAlert('error','保存失败: '+e);}
+}
+function showCfgAlert(type,msg){
+  document.getElementById('config-alert').innerHTML=`<div class="alert alert-${type}">${msg}</div>`;
+  setTimeout(()=>{const el=document.getElementById('config-alert');if(el)el.innerHTML='';},5000);
+}
+async function testScanner(){
+  const el=document.getElementById('scanner-test-result');el.textContent='测试中…';el.style.color='var(--muted)';
+  try{const d=await(await fetch('/api/scanner/health')).json();
+    el.textContent=d.status==='ok'?'✅ 连通':'❌ 不可达';el.style.color=d.status==='ok'?'#3fb950':'#f85149';
+  }catch{el.textContent='❌ 请求失败';el.style.color='#f85149';}
+}
+
+// ── Change Password ──────────────────────────────────────
+async function changePassword(){
+  const old=document.getElementById('pw-old').value;
+  const nw=document.getElementById('pw-new').value;
+  const nw2=document.getElementById('pw-new2').value;
+  if(nw!==nw2)return showPwAlert('warn','两次新密码不一致');
+  if(nw.length<6)return showPwAlert('warn','新密码至少 6 位');
+  try{const r=await fetch('/api/auth/change_password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({old_password:old,new_password:nw})});
+    const d=await r.json();showPwAlert(r.ok?'success':'error',d.message||d.error);
+    if(r.ok)['pw-old','pw-new','pw-new2'].forEach(id=>document.getElementById(id).value='');
+  }catch(e){showPwAlert('error','请求失败: '+e);}
+}
+function showPwAlert(type,msg){document.getElementById('pw-alert').innerHTML=`<div class="alert alert-${type}">${msg}</div>`;}
+
+// ── Admin: Pending ────────────────────────────────────────
+async function loadPending(){
+  const list=document.getElementById('pending-list');
+  list.innerHTML='<div style="color:var(--muted);font-size:13px">加载中…</div>';
+  try{
+    const rows=await(await fetch('/api/admin/pending')).json();
+    updatePendingBadge(rows.filter(r=>r.status==='pending').length);
+    if(!rows.length){list.innerHTML='<div style="color:var(--muted);font-size:13px">暂无注册申请</div>';return;}
+    const sc2cls={pending:'badge-yellow',approved:'badge-green',rejected:'badge-red'};
+    const sc2txt={pending:'待审核',approved:'已批准',rejected:'已拒绝'};
+    list.innerHTML=rows.map(r=>{
+      const btns=r.status==='pending'
+        ?`<button class="btn btn-success btn-sm" onclick="approveReg(${r.reg_id})">✔ 批准</button>
+           <button class="btn btn-danger btn-sm" onclick="rejectReg(${r.reg_id})">✘ 拒绝</button>`:'';
+      return `<div class="pending-item">
+        <div class="pending-info">
+          <div class="pending-id">🆔 ${r.user_id} &nbsp;·&nbsp; 👤 ${r.name}</div>
+          <div class="pending-meta">提交时间：${r.submitted_at}</div>
+        </div>
+        <span class="badge ${sc2cls[r.status]||'badge-gray'}">${sc2txt[r.status]||r.status}</span>
+        <div style="display:flex;gap:6px;margin-left:10px">${btns}</div>
+      </div>`;
+    }).join('');
+  }catch(e){list.innerHTML=`<div style="color:#f85149">加载失败: ${e}</div>`;}
+}
+async function approveReg(id){const r=await fetch(`/api/admin/approve/${id}`,{method:'POST'});const d=await r.json();alert(d.message||d.error);loadPending();}
+async function rejectReg(id){if(!confirm('确认拒绝该注册申请？'))return;const r=await fetch(`/api/admin/reject/${id}`,{method:'POST'});const d=await r.json();alert(d.message||d.error);loadPending();}
+function updatePendingBadge(n){const b=document.getElementById('pending-badge');if(n>0){b.textContent=n;b.style.display='';}else b.style.display='none';}
+async function pollPendingCount(){try{const rows=await(await fetch('/api/admin/pending')).json();updatePendingBadge(rows.filter(r=>r.status==='pending').length);}catch{}}
+
+// ── Admin: Users ──────────────────────────────────────────
+async function loadUsers(){
+  const tbody=document.getElementById('users-body');
+  tbody.innerHTML='<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px">加载中…</td></tr>';
+  try{
+    const rows=await(await fetch('/api/admin/users')).json();
+    tbody.innerHTML=rows.map(u=>{
+      const isAdmin=u.role==='admin';
+      const scBadge=u.status==='active'?'<span class="badge badge-green">正常</span>':'<span class="badge badge-red">禁用</span>';
+      const roleBadge=isAdmin?'<span class="badge badge-purple">管理员</span>':'<span class="badge badge-gray">用户</span>';
+      const toggleBtn=isAdmin?'':(u.status==='active'
+        ?`<button class="btn btn-danger btn-sm" onclick="toggleUser('${u.user_id}','disabled')">禁用</button>`
+        :`<button class="btn btn-success btn-sm" onclick="toggleUser('${u.user_id}','active')">启用</button>`);
+      return `<tr><td style="font-family:monospace">${u.user_id}</td><td>${u.name}</td><td>${roleBadge}</td><td>${scBadge}</td><td style="font-size:11.5px;color:var(--muted)">${u.created_at||'—'}</td><td>${toggleBtn}</td></tr>`;
+    }).join('');
+  }catch(e){tbody.innerHTML=`<tr><td colspan="6" style="text-align:center;color:#f85149;padding:18px">加载失败: ${e}</td></tr>`;}
+}
+async function toggleUser(uid,status){
+  if(!confirm(`确认将用户 ${uid} 设为${status==='active'?'启用':'禁用'}？`))return;
+  await fetch(`/api/admin/users/${uid}/status`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})});
+  loadUsers();
+}
+
+// ── Admin: Queue ──────────────────────────────────────────
+async function loadQueue(){
+  const tbody=document.getElementById('queue-body');
+  tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px">加载中…</td></tr>';
+  try{
+    const rows=await(await fetch('/api/scan/queue_list')).json();
+    if(!rows.length){tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px">暂无队列任务</td></tr>';return;}
+    const st2cls={queued:'badge-yellow',submitting:'badge-blue',submitted:'badge-green',failed:'badge-red'};
+    tbody.innerHTML=rows.map(q=>{
+      const priBadge=q.priority>=100?'<span class="pri pri-high">高 (Admin)</span>':'<span class="pri pri-low">标准</span>';
+      const bid=q.batch_id?q.batch_id.substring(0,12)+'…':'—';
+      const sc=q.status||'unknown';
+      return `<tr>
+        <td style="font-family:monospace;font-size:11px">${(q.token||'').substring(0,10)}…</td>
+        <td>${q.user_id||'—'}</td><td>${priBadge}</td>
+        <td><span class="badge ${st2cls[sc]||'badge-gray'}">${sc}</span></td>
+        <td>${(q.submitted_count||0).toLocaleString()}</td>
+        <td style="font-family:monospace;font-size:11px">${bid}</td>
+        <td style="font-size:11px;color:var(--muted)">${q.queued_at||'—'}</td></tr>`;
+    }).join('');
+  }catch(e){tbody.innerHTML=`<tr><td colspan="7" style="text-align:center;color:#f85149;padding:18px">加载失败: ${e}</td></tr>`;}
+}
+
+// ── Files Panel ───────────────────────────────────────────
+function toggleFilesPanel(){const p=document.getElementById('files-panel');p.classList.toggle('open');if(p.classList.contains('open'))loadFiles();}
+async function loadFiles(){
+  const body=document.getElementById('fp-body');
+  try{
+    const files=await(await fetch('/api/files')).json();
+    const isAdmin=_me&&_me.role==='admin';
+    if(!files.length){body.innerHTML='<div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">暂无结果文件</div>';return;}
+    body.innerHTML=files.map(f=>{
+      const kb=(f.size/1024).toFixed(1);const enc=encodeURIComponent(f.path);
+      const who=isAdmin?`<span class="fp-who">${f.user_name||f.user_id}</span>`:'';
+      return `<div class="fp-item"><span class="fp-name" title="${f.path}">${f.name}</span>${who}<span class="fp-size">${kb}KB</span><a class="fp-dl" href="/api/download?path=${enc}" download>⬇ 下载</a></div>`;
+    }).join('');
+  }catch(e){body.innerHTML=`<div style="padding:14px;color:#f85149;font-size:12px">加载失败: ${e}</div>`;}
+}
+
+// ── Admin: Chat Logs ─────────────────────────────────────
+async function loadChatLogUsers(){
+  try{
+    const rows=await(await fetch('/api/admin/chat_users')).json();
+    const sel=document.getElementById('cl-user-sel');
+    sel.innerHTML='<option value="">— 请选择 —</option>';
+    rows.forEach(u=>{
+      const opt=document.createElement('option');
+      opt.value=u.user_id;
+      opt.textContent=`${u.name||u.user_id} (${u.user_id}) · ${u.msg_count} 条 · 最近 ${(u.last_at||'').substring(0,10)}`;
+      sel.appendChild(opt);
+    });
+    document.getElementById('cl-count-label').textContent=rows.length?`共 ${rows.length} 位用户有对话记录`:'暂无记录';
+  }catch(e){console.warn('加载对话用户列表失败:',e);}
+}
+async function clLoadPreview(){
+  const uid=document.getElementById('cl-user-sel').value;
+  const body=document.getElementById('cl-preview-body');
+  const hint=document.getElementById('cl-preview-hint');
+  const dlBtn=document.getElementById('cl-dl-btn');
+  const countLbl=document.getElementById('cl-count-label');
+  if(!uid){
+    body.innerHTML='<div style="text-align:center;color:var(--muted);font-size:12.5px;padding:24px 0">请先选择用户</div>';
+    if(hint)hint.textContent='';dlBtn.disabled=true;return;
+  }
+  const start=document.getElementById('cl-start').value;
+  const end=document.getElementById('cl-end').value;
+  const qs=new URLSearchParams({user_id:uid});
+  if(start)qs.append('start',start);
+  if(end)qs.append('end',end);
+  body.innerHTML='<div style="text-align:center;color:var(--muted);font-size:12.5px;padding:24px 0">加载中…</div>';
+  try{
+    const rows=await(await fetch('/api/admin/chat_logs?'+qs)).json();
+    countLbl.textContent=`共 ${rows.length} 条消息`;
+    dlBtn.disabled=rows.length===0;
+    if(hint)hint.textContent=rows.length?`${rows.length} 条`:'';
+    if(!rows.length){body.innerHTML='<div style="text-align:center;color:var(--muted);font-size:12.5px;padding:24px 0">该条件下暂无对话记录</div>';return;}
+    // 渲染对话气泡
+    let html='';
+    // 按时间日期分组
+    let lastDate='';
+    rows.forEach(r=>{
+      const dateStr=(r.created_at||'').substring(0,10);
+      if(dateStr&&dateStr!==lastDate){
+        html+=`<div style="display:flex;align-items:center;gap:8px;margin:4px 0">
+          <div style="flex:1;height:1px;background:var(--border)"></div>
+          <span style="font-size:11px;color:var(--muted);white-space:nowrap">${dateStr}</span>
+          <div style="flex:1;height:1px;background:var(--border)"></div></div>`;
+        lastDate=dateStr;
+      }
+      const isHuman=r.role==='human';
+      const timeStr=(r.created_at||'').substring(11,16);
+      const safeContent=mdLite(r.content||'（空）');
+      const tc=(r.tool_calls&&r.tool_calls.length)
+        ?`<div class="tool-tags" style="margin-top:6px">${r.tool_calls.map(t=>`<span class="tool-tag">⚡ ${t}</span>`).join('')}</div>`:'';
+      if(isHuman){
+        html+=`<div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px">
+          <div class="bubble user" style="max-width:72%">${safeContent}</div>
+          <span style="font-size:10.5px;color:var(--muted);padding-right:2px">${timeStr}</span>
+        </div>`;
+      } else {
+        html+=`<div style="display:flex;flex-direction:column;align-items:flex-start;gap:2px">
+          <div class="bubble ai" style="max-width:80%">${safeContent}${tc}</div>
+          <span style="font-size:10.5px;color:var(--muted);padding-left:2px">${timeStr}</span>
+        </div>`;
+      }
+    });
+    body.innerHTML=html;
+    body.scrollTop=body.scrollHeight;
+  }catch(e){body.innerHTML=`<div style="text-align:center;color:#f85149;font-size:12.5px;padding:24px 0">加载失败: ${e}</div>`;dlBtn.disabled=true;}
+}
+function clDownload(){
+  const uid=document.getElementById('cl-user-sel').value;
+  if(!uid)return;
+  const start=document.getElementById('cl-start').value;
+  const end=document.getElementById('cl-end').value;
+  const qs=new URLSearchParams({user_id:uid});
+  if(start)qs.append('start',start);
+  if(end)qs.append('end',end);
+  window.location.href='/api/admin/chat_logs/download?'+qs;
+}
+function clClearDates(){
+  document.getElementById('cl-start').value='';
+  document.getElementById('cl-end').value='';
+  clLoadPreview();
+}
+
+// ── Init ──────────────────────────────────────────────────
+(async()=>{const ok=await checkMe();if(ok)bootApp();})();
+</script>
+</body>
+</html>

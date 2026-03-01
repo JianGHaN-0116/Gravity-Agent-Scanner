@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""
+web_app.py — GravityAgent Web Interface  (Multi-User Edition)
+"""
+from __future__ import annotations
+
+import hashlib, heapq, json, os, re, secrets, shutil, sqlite3, subprocess
+import tempfile, threading, time
+from datetime import datetime
+from functools import wraps
+from pathlib import Path
+
+import httpx
+from flask import Flask, g, jsonify, render_template, request, send_file, session
+
+BASE_DIR     = Path("/home/mlnba4090/final")
+BATCH_DB_DIR = BASE_DIR / "data"
+MASTER_DB    = BASE_DIR / "master.db"
+AGENT_DIR    = Path(__file__).parent
+USERS_DB     = AGENT_DIR / "users.db"
+UPLOAD_DIR   = BASE_DIR / "upload"
+DOWNLOAD_DIR = BASE_DIR / "download"
+
+# 文件大小限制
+MAX_SIZE_ADMIN = 10 * 1024 ** 3   # 10 GB
+MAX_SIZE_USER  = 500 * 1024 ** 2  # 500 MB
+
+DEFAULT_CONFIG = {
+    "llm_api_key":  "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",
+    "llm_base_url": "https://integrate.api.nvidia.com/v1",
+    "llm_model":    "z-ai/glm4.7",
+    "scanner_api":  "http://127.0.0.1:3000",
+    "proxy_url":    "http://127.0.0.1:7890",
+    "enable_proxy": True,
+}
+
+# ── DB ────────────────────────────────────────────────────────
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(USERS_DB))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+def init_db():
+    # 确保上传/下载目录存在
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    with _db() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id       TEXT PRIMARY KEY,
+                name          TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role          TEXT NOT NULL DEFAULT 'user',
+                status        TEXT NOT NULL DEFAULT 'active',
+                created_at    TEXT DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS pending_registrations (
+                reg_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id       TEXT NOT NULL UNIQUE,
+                name          TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                submitted_at  TEXT DEFAULT (datetime('now','localtime')),
+                status        TEXT NOT NULL DEFAULT 'pending'
+            );
+            CREATE TABLE IF NOT EXISTS user_configs (
+                user_id     TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scan_ownership (
+                batch_id     TEXT PRIMARY KEY,
+                user_id      TEXT NOT NULL,
+                priority     INTEGER NOT NULL DEFAULT 1,
+                submitted_at TEXT DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS user_files (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     TEXT NOT NULL,
+                file_path   TEXT NOT NULL UNIQUE,
+                file_name   TEXT NOT NULL,
+                file_size   INTEGER DEFAULT 0,
+                created_at  TEXT DEFAULT (datetime('now','localtime'))
+            );
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     TEXT NOT NULL,
+                role        TEXT NOT NULL,
+                content     TEXT NOT NULL,
+                tool_calls  TEXT DEFAULT '[]',
+                created_at  TEXT DEFAULT (datetime('now','localtime'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
+        """)
+    _ensure_admin()
+
+def _sha256(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+def _ensure_admin():
+    with _db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
+            return
+        conn.execute(
+            "INSERT INTO users (user_id,name,password_hash,role,status) VALUES (?,?,?,?,?)",
+            ("admin","管理员",_sha256("admin123"),"admin","active"),
+        )
+    print("\n⚙  首次启动 — 默认管理员账号已创建")
+    print("   用户名: admin  /  初始密码: admin123")
+    print("   请登录后立即修改密码！\n")
+
+# ── Auth ──────────────────────────────────────────────────────
+
+def _current_user() -> dict | None:
+    uid = session.get("user_id")
+    if not uid:
+        return None
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT user_id,name,role,status FROM users WHERE user_id=?",(uid,)
+        ).fetchone()
+    if row and row["status"] == "active":
+        return dict(row)
+    return None
+
+def login_required(f):
+    @wraps(f)
+    def dec(*a, **kw):
+        u = _current_user()
+        if not u: return jsonify({"error":"未登录","code":"UNAUTHORIZED"}),401
+        g.user = u; return f(*a, **kw)
+    return dec
+
+def admin_required(f):
+    @wraps(f)
+    def dec(*a, **kw):
+        u = _current_user()
+        if not u: return jsonify({"error":"未登录","code":"UNAUTHORIZED"}),401
+        if u["role"]!="admin": return jsonify({"error":"需要管理员权限","code":"FORBIDDEN"}),403
+        g.user = u; return f(*a, **kw)
+    return dec
+
+# ── Per-user config & Agent ───────────────────────────────────
+
+_agent_cache: dict[str,object] = {}
+_agent_lock  = threading.Lock()
+_conv_hist:  dict[str,list]   = {}
+_conv_lock   = threading.Lock()
+
+def _get_cfg(uid: str) -> dict:
+    with _db() as conn:
+        row = conn.execute("SELECT config_json FROM user_configs WHERE user_id=?",(uid,)).fetchone()
+    if row:
+        try: return {**DEFAULT_CONFIG, **json.loads(row["config_json"])}
+        except: pass
+    return dict(DEFAULT_CONFIG)
+
+def _save_cfg(uid: str, cfg: dict):
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO user_configs (user_id,config_json) VALUES (?,?)",
+            (uid, json.dumps(cfg, ensure_ascii=False)),
+        )
+
+def _build_agent(uid: str):
+    from langchain_openai import ChatOpenAI
+    from langgraph.prebuilt import create_react_agent
+    import agent as am
+    cfg   = _get_cfg(uid)
+    proxy = cfg["proxy_url"] if cfg.get("enable_proxy") else None
+    hc    = httpx.Client(proxy=proxy)      if proxy else httpx.Client(trust_env=False)
+    ahc   = httpx.AsyncClient(proxy=proxy) if proxy else httpx.AsyncClient(trust_env=False)
+    am.SCANNER_API=cfg["scanner_api"]; am.LLM_API_KEY=cfg["llm_api_key"]
+    am.LLM_BASE_URL=cfg["llm_base_url"]; am.LLM_MODEL=cfg["llm_model"]
+    llm = ChatOpenAI(model=cfg["llm_model"],temperature=0,api_key=cfg["llm_api_key"],
+        base_url=cfg["llm_base_url"],http_client=hc,http_async_client=ahc)
+    tools=[am.list_organizations,am.query_org_stats,am.query_org_alive_ips,
+           am.submit_scan,am.submit_scan_prefix,am.get_batch_status,am.get_alive_ips]
+    return create_react_agent(model=llm,tools=tools,prompt=am.SYSTEM_PROMPT)
+
+def _get_agent(uid: str):
+    with _agent_lock:
+        if uid not in _agent_cache:
+            _agent_cache[uid] = _build_agent(uid)
+        return _agent_cache[uid]
+
+def _rebuild_agent(uid: str):
+    with _agent_lock:
+        _agent_cache[uid] = _build_agent(uid)
+
+# ── Priority Scan Queue ───────────────────────────────────────
+
+_pq:      list           = []
+_pq_lock  = threading.Lock()
+_pq_event = threading.Event()
+_pq_meta: dict[str,dict] = {}
+
+def _enqueue(uid: str, role: str, fpath: str, count: int) -> str:
+    token = secrets.token_hex(8)
+    pri   = 100 if role=="admin" else 1
+    with _pq_lock:
+        heapq.heappush(_pq, (-pri, time.time(), token, uid, fpath))
+        _pq_meta[token] = {"status":"queued","user_id":uid,"priority":pri,
+            "submitted_count":count,"batch_id":None,
+            "queued_at":datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    _pq_event.set()
+    return token
+
+def _scan_worker():
+    while True:
+        _pq_event.wait(timeout=5); _pq_event.clear()
+        while True:
+            with _pq_lock:
+                if not _pq: break
+                item = heapq.heappop(_pq)
+            _,_,token,uid,fpath = item
+            with _pq_lock:
+                if token in _pq_meta: _pq_meta[token]["status"]="submitting"
+            batch_id = _do_submit(fpath)
+            try: os.unlink(fpath)
+            except: pass
+            with _pq_lock:
+                if token in _pq_meta:
+                    _pq_meta[token]["status"]="submitted" if batch_id else "failed"
+                    _pq_meta[token]["batch_id"]=batch_id
+            if batch_id:
+                pri = _pq_meta.get(token,{}).get("priority",1)
+                with _db() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO scan_ownership(batch_id,user_id,priority) VALUES(?,?,?)",
+                        (batch_id,uid,pri))
+
+threading.Thread(target=_scan_worker,daemon=True,name="scan-worker").start()
+
+# ── Scanner helpers ───────────────────────────────────────────
+
+def _scanner_get(path: str, cfg: dict|None=None) -> dict|list|None:
+    base=(cfg or DEFAULT_CONFIG).get("scanner_api",DEFAULT_CONFIG["scanner_api"])
+    try:
+        with httpx.Client(trust_env=False,timeout=5) as c:
+            return c.get(f"{base}{path}").json()
+    except: return None
+
+def _do_submit(fpath: str) -> str|None:
+    base=DEFAULT_CONFIG["scanner_api"]
+    try:
+        with _db() as conn:
+            row=conn.execute("SELECT config_json FROM user_configs WHERE user_id='admin'").fetchone()
+        if row: base=json.loads(row["config_json"]).get("scanner_api",base)
+    except: pass
+    cmd=["curl","-s","-X","POST",f"{base}/api/batch","-F",f"file=@{fpath}"]
+    try:
+        r=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
+        return json.loads(r.stdout).get("batch_id")
+    except: return None
+
+def _get_batch_info(bid: str) -> dict|None:
+    data=_scanner_get("/api/batch")
+    if isinstance(data,list):
+        for b in data:
+            id_=b.get("id","")
+            if id_==bid or id_.startswith(bid[:8]): return b
+    if MASTER_DB.exists():
+        try:
+            conn=sqlite3.connect(f"file:{MASTER_DB}?mode=ro",uri=True)
+            conn.row_factory=sqlite3.Row
+            row=conn.execute("SELECT * FROM batches WHERE id=? OR id LIKE ?",
+                (bid,bid[:8]+"%")).fetchone()
+            conn.close()
+            if row: return dict(row)
+        except: pass
+    return None
+
+def _reg_file(uid: str, path: str):
+    p=Path(path)
+    if not p.exists(): return
+    # 将结果文件复制到 download/<uid>/ 目录
+    uid_dl_dir = DOWNLOAD_DIR / uid
+    uid_dl_dir.mkdir(parents=True, exist_ok=True)
+    dest = uid_dl_dir / p.name
+    if not dest.exists():
+        try: shutil.copy2(str(p), str(dest))
+        except Exception: dest = p  # 复制失败则保持原路径
+    target = dest if dest.exists() else p
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO user_files(user_id,file_path,file_name,file_size) VALUES(?,?,?,?)",
+            (uid,str(target),target.name,target.stat().st_size))
+
+def _parse_files(uid: str, reply: str):
+    for m in re.findall(r"(/[\w/.\-]+\.(?:txt|csv|json|list))",reply):
+        _reg_file(uid,m)
+
+# ── Chat history persistence ──────────────────────────────────
+
+def _db_save_msg(uid: str, role: str, content: str, tool_calls: list | None = None):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO chat_history(user_id,role,content,tool_calls) VALUES(?,?,?,?)",
+            (uid, role, content, json.dumps(tool_calls or [], ensure_ascii=False)),
+        )
+
+def _db_load_history(uid: str) -> list[dict]:
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT role,content,tool_calls,created_at FROM chat_history "
+            "WHERE user_id=? ORDER BY id ASC", (uid,)
+        ).fetchall()
+    result = []
+    for r in rows:
+        try: tc = json.loads(r["tool_calls"] or "[]")
+        except: tc = []
+        result.append({"role": r["role"], "content": r["content"],
+                        "tool_calls": tc, "created_at": r["created_at"]})
+    return result
+
+def _db_clear_history(uid: str):
+    with _db() as conn:
+        conn.execute("DELETE FROM chat_history WHERE user_id=?", (uid,))
+
+def _rebuild_conv_from_db(uid: str) -> list:
+    """从数据库重建 LangChain 消息列表，用于恢复上下文"""
+    from langchain_core.messages import HumanMessage, AIMessage
+    rows = _db_load_history(uid)
+    msgs = []
+    for r in rows:
+        if r["role"] == "human":
+            msgs.append(HumanMessage(content=r["content"]))
+        elif r["role"] == "ai":
+            msgs.append(AIMessage(content=r["content"]))
+    return msgs
+
+# ── Flask App ─────────────────────────────────────────────────
+
+app=Flask(__name__,template_folder=str(AGENT_DIR/"templates"))
+
+# 持久化 secret_key，重启后 session 不失效
+_SK_FILE = AGENT_DIR / ".secret_key"
+if _SK_FILE.exists():
+    app.secret_key = _SK_FILE.read_text().strip()
+else:
+    _sk = secrets.token_hex(32)
+    _SK_FILE.write_text(_sk)
+    app.secret_key = _sk
+
+from datetime import timedelta
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
+
+@app.route("/")
+def index(): return render_template("index.html")
+
+# Auth routes
+@app.route("/api/auth/login",methods=["POST"])
+def api_login():
+    d=request.get_json(force=True)
+    uid=(d.get("user_id") or "").strip(); pw=d.get("password") or ""
+    if not uid or not pw: return jsonify({"error":"用户名和密码不能为空"}),400
+    with _db() as conn:
+        row=conn.execute(
+            "SELECT user_id,name,role,status,password_hash FROM users WHERE user_id=?",(uid,)
+        ).fetchone()
+    if not row or row["password_hash"]!=_sha256(pw):
+        return jsonify({"error":"用户名或密码错误"}),401
+    if row["status"]!="active": return jsonify({"error":"账号已被禁用"}),403
+    session.permanent=True; session["user_id"]=row["user_id"]
+    return jsonify({"user_id":row["user_id"],"name":row["name"],"role":row["role"]})
+
+@app.route("/api/auth/logout",methods=["POST"])
+def api_logout(): session.clear(); return jsonify({"status":"ok"})
+
+@app.route("/api/auth/me")
+def api_me():
+    u=_current_user()
+    if not u: return jsonify({"error":"未登录","code":"UNAUTHORIZED"}),401
+    return jsonify(u)
+
+@app.route("/api/auth/change_password",methods=["POST"])
+@login_required
+def api_change_password():
+    d=request.get_json(force=True)
+    old=d.get("old_password") or ""; new=d.get("new_password") or ""
+    if len(new)<6: return jsonify({"error":"新密码长度至少 6 位"}),400
+    uid=g.user["user_id"]
+    with _db() as conn:
+        row=conn.execute("SELECT password_hash FROM users WHERE user_id=?",(uid,)).fetchone()
+        if not row or row["password_hash"]!=_sha256(old):
+            return jsonify({"error":"原密码错误"}),401
+        conn.execute("UPDATE users SET password_hash=? WHERE user_id=?",(_sha256(new),uid))
+    return jsonify({"status":"ok","message":"密码已修改"})
+
+# Register
+@app.route("/api/register",methods=["POST"])
+def api_register():
+    d=request.get_json(force=True)
+    uid=(d.get("user_id") or "").strip(); name=(d.get("name") or "").strip(); pw=d.get("password") or ""
+    if not uid or not name or not pw: return jsonify({"error":"用户名、姓名和密码均不能为空"}),400
+    if not(3<=len(uid)<=32): return jsonify({"error":"用户名长度须在 3–32 字符之间"}),400
+    if len(pw)<6: return jsonify({"error":"密码长度至少 6 位"}),400
+    with _db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE user_id=?",(uid,)).fetchone():
+            return jsonify({"error":"该用户名已存在"}),409
+        if conn.execute("SELECT 1 FROM pending_registrations WHERE user_id=? AND status='pending'",(uid,)).fetchone():
+            return jsonify({"error":"该用户名已有待审核申请"}),409
+        conn.execute("INSERT INTO pending_registrations(user_id,name,password_hash) VALUES(?,?,?)",
+            (uid,name,_sha256(pw)))
+    return jsonify({"status":"ok","message":"注册申请已提交，请等待管理员审核"})
+
+# Admin routes
+@app.route("/api/admin/pending")
+@admin_required
+def api_admin_pending():
+    with _db() as conn:
+        rows=conn.execute(
+            "SELECT reg_id,user_id,name,submitted_at,status FROM pending_registrations ORDER BY submitted_at DESC"
+        ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.route("/api/admin/approve/<int:reg_id>",methods=["POST"])
+@admin_required
+def api_admin_approve(reg_id):
+    with _db() as conn:
+        row=conn.execute(
+            "SELECT * FROM pending_registrations WHERE reg_id=? AND status='pending'",(reg_id,)
+        ).fetchone()
+        if not row: return jsonify({"error":"申请不存在或已处理"}),404
+        conn.execute(
+            "INSERT OR IGNORE INTO users(user_id,name,password_hash,role,status) VALUES(?,?,?,?,?)",
+            (row["user_id"],row["name"],row["password_hash"],"user","active"))
+        conn.execute("UPDATE pending_registrations SET status='approved' WHERE reg_id=?",(reg_id,))
+    return jsonify({"status":"ok","message":f"已批准用户 {row['user_id']}"})
+
+@app.route("/api/admin/reject/<int:reg_id>",methods=["POST"])
+@admin_required
+def api_admin_reject(reg_id):
+    with _db() as conn:
+        row=conn.execute(
+            "SELECT user_id FROM pending_registrations WHERE reg_id=? AND status='pending'",(reg_id,)
+        ).fetchone()
+        if not row: return jsonify({"error":"申请不存在或已处理"}),404
+        conn.execute("UPDATE pending_registrations SET status='rejected' WHERE reg_id=?",(reg_id,))
+    return jsonify({"status":"ok","message":"已拒绝申请"})
+
+@app.route("/api/admin/users")
+@admin_required
+def api_admin_users():
+    with _db() as conn:
+        rows=conn.execute(
+            "SELECT user_id,name,role,status,created_at FROM users ORDER BY created_at DESC"
+        ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.route("/api/admin/users/<uid>/status",methods=["POST"])
+@admin_required
+def api_admin_user_toggle(uid):
+    d=request.get_json(force=True); ns=d.get("status")
+    if ns not in("active","disabled"): return jsonify({"error":"无效状态"}),400
+    if uid=="admin": return jsonify({"error":"不能修改管理员状态"}),403
+    with _db() as conn:
+        conn.execute("UPDATE users SET status=? WHERE user_id=?",(ns,uid))
+    with _agent_lock: _agent_cache.pop(uid,None)
+    return jsonify({"status":"ok"})
+
+# Per-user config
+@app.route("/api/config",methods=["GET"])
+@login_required
+def api_config_get():
+    cfg=_get_cfg(g.user["user_id"])
+    key=cfg.get("llm_api_key","")
+    cfg["llm_api_key_display"]=(key[:8]+"..."+key[-4:]) if len(key)>12 else key
+    cfg.pop("llm_api_key",None)
+    return jsonify(cfg)
+
+@app.route("/api/config",methods=["POST"])
+@login_required
+def api_config_set():
+    d=request.get_json(force=True); uid=g.user["user_id"]
+    allowed={"llm_api_key","llm_base_url","llm_model","scanner_api","proxy_url","enable_proxy"}
+    cfg=_get_cfg(uid)
+    for k,v in d.items():
+        if k in allowed: cfg[k]=v
+    _save_cfg(uid,cfg)
+    threading.Thread(target=_rebuild_agent,args=(uid,),daemon=True).start()
+    return jsonify({"status":"ok","message":"配置已保存，Agent 正在重新初始化…"})
+
+# Chat
+@app.route("/api/chat",methods=["POST"])
+@login_required
+def api_chat():
+    from langchain_core.messages import HumanMessage
+    body=request.get_json(force=True); msg=body.get("message","").strip()
+    if not msg: return jsonify({"error":"消息不能为空"}),400
+    uid=g.user["user_id"]; agent=_get_agent(uid)
+    with _conv_lock:
+        # 若内存中没有该用户的对话，从 DB 恢复
+        if uid not in _conv_hist:
+            _conv_hist[uid] = _rebuild_conv_from_db(uid)
+        hist=_conv_hist[uid]
+        hist.append(HumanMessage(content=msg)); snap=list(hist)
+    try:
+        resp=agent.invoke({"messages":snap}); reply=""; tools=[]
+        for m in resp["messages"]:
+            if m.type=="ai" and m.content: reply=m.content
+            if hasattr(m,"tool_calls") and m.tool_calls:
+                for tc in m.tool_calls: tools.append(tc.get("name",""))
+        tools=list(dict.fromkeys(tools))
+        with _conv_lock: _conv_hist[uid]=list(resp["messages"])
+        # 持久化本轮问答
+        _db_save_msg(uid, "human", msg)
+        _db_save_msg(uid, "ai", reply, tools)
+        _parse_files(uid,reply)
+        return jsonify({"reply":reply,"tool_calls":tools})
+    except Exception as e: return jsonify({"error":str(e)}),500
+
+@app.route("/api/chat/reset",methods=["POST"])
+@login_required
+def api_chat_reset():
+    uid=g.user["user_id"]
+    with _conv_lock: _conv_hist.pop(uid,None)
+    _db_clear_history(uid)
+    return jsonify({"status":"ok"})
+
+@app.route("/api/chat/history")
+@login_required
+def api_chat_history():
+    """返回当前用户的历史对话记录（供前端渲染）"""
+    return jsonify(_db_load_history(g.user["user_id"]))
+
+# Scan upload
+@app.route("/api/scan/upload",methods=["POST"])
+@login_required
+def api_scan_upload():
+    if "file" not in request.files: return jsonify({"error":"未收到文件"}),400
+    f=request.files["file"]
+    if not f.filename: return jsonify({"error":"文件名为空"}),400
+    uid=g.user["user_id"]; role=g.user["role"]; cfg=_get_cfg(uid)
+    if _scanner_get("/api/stats",cfg) is None:
+        return jsonify({"error":f"Scanner 不可达 ({cfg['scanner_api']})，请先启动 gravity-scanner"}),503
+    # 保存上传文件到 upload/<uid>/ 目录
+    uid_up_dir = UPLOAD_DIR / uid
+    uid_up_dir.mkdir(parents=True, exist_ok=True)
+    stem   = Path(f.filename).stem or "upload"
+    suffix = Path(f.filename).suffix or ".txt"
+    ts     = datetime.now().strftime("%Y%m%d_%H%M%S")
+    upload_path = uid_up_dir / f"{stem}_{ts}{suffix}"
+    f.save(str(upload_path))
+    # 文件大小限制检查
+    max_size   = MAX_SIZE_ADMIN if role == "admin" else MAX_SIZE_USER
+    limit_str  = "10 GB"        if role == "admin" else "500 MB"
+    fsize = upload_path.stat().st_size
+    if fsize > max_size:
+        try: upload_path.unlink()
+        except: pass
+        return jsonify({"error":f"文件大小 ({fsize/1024/1024:.1f} MB) 超出限制，您的上限为 {limit_str}"}),413
+    try:
+        import agent as am
+        am.SCANNER_API=cfg["scanner_api"]
+        raw=[l.strip() for l in open(str(upload_path)) if l.strip() and not l.startswith("#")]
+        notes=[]; ips=am._resolve_mixed_lines(raw,65536,notes)
+        if not ips:
+            return jsonify({"error":"文件中未找到有效的 IPv6 地址或 CIDR 行"}),400
+        # 展开后的提交文件放临时目录，由 worker 提交后删除
+        st=tempfile.NamedTemporaryFile(mode="w",suffix=".txt",delete=False,dir=str(BASE_DIR))
+        st.write("\n".join(ips)); st.flush(); st.close()
+        sub_path=st.name; count=len(ips)
+    except Exception as e:
+        return jsonify({"error":f"文件解析失败: {e}"}),500
+    token=_enqueue(uid,role,sub_path,count)
+    return jsonify({"queue_token":token,"submitted_count":count,
+        "expand_notes":notes[:10],"priority":100 if role=="admin" else 1,
+        "max_size_mb": max_size//1024//1024})
+
+@app.route("/api/scan/queue/<token>")
+@login_required
+def api_scan_queue(token):
+    with _pq_lock: info=dict(_pq_meta.get(token) or {})
+    if not info: return jsonify({"error":"无效 token"}),404
+    if g.user["role"]!="admin" and info.get("user_id")!=g.user["user_id"]:
+        return jsonify({"error":"无权限"}),403
+    return jsonify(info)
+
+@app.route("/api/scan/status/<batch_id>")
+@login_required
+def api_scan_status(batch_id):
+    if g.user["role"]!="admin":
+        with _db() as conn:
+            row=conn.execute("SELECT user_id FROM scan_ownership WHERE batch_id=?",(batch_id,)).fetchone()
+        if not row or row["user_id"]!=g.user["user_id"]:
+            return jsonify({"error":"无权限访问此批次"}),403
+    info=_get_batch_info(batch_id)
+    if not info: return jsonify({"error":f"未找到批次 {batch_id}"}),404
+    t=info.get("total_targets",0) or 0; s=info.get("scanned_targets",0) or 0; a=info.get("alive_targets",0) or 0
+    return jsonify({"batch_id":batch_id,"status":info.get("status","unknown"),
+        "total_targets":t,"scanned_targets":s,"alive_targets":a,
+        "hit_rate":round(a/t*100,2) if t else 0.0,
+        "progress":round(s/t*100,1) if t else 0.0,"created_at":info.get("created_at","")})
+
+@app.route("/api/scan/batches")
+@login_required
+def api_scan_batches():
+    uid=g.user["user_id"]; is_admin=g.user["role"]=="admin"
+    if not is_admin:
+        with _db() as conn:
+            owned={r["batch_id"] for r in conn.execute(
+                "SELECT batch_id FROM scan_ownership WHERE user_id=?",(uid,)).fetchall()}
+    else: owned=None
+    # 构建提交者映射（管理员视图使用）
+    with _db() as conn:
+        ownership_map = {
+            r["batch_id"]: {"user_id": r["user_id"], "user_name": r["user_name"] or r["user_id"]}
+            for r in conn.execute(
+                "SELECT so.batch_id, so.user_id, u.name AS user_name "
+                "FROM scan_ownership so LEFT JOIN users u ON so.user_id=u.user_id"
+            ).fetchall()
+        }
+    data=_scanner_get("/api/batch")
+    if isinstance(data,list):
+        result=[]
+        for b in data:
+            bid=b.get("id","")
+            if owned is not None and bid not in owned: continue
+            t=b.get("total_targets",0) or 0; a=b.get("alive_targets",0) or 0
+            owner=ownership_map.get(bid,{})
+            result.append({"id":bid,"name":b.get("name",""),"status":b.get("status",""),
+                "total_targets":t,"scanned_targets":b.get("scanned_targets",0),
+                "alive_targets":a,"hit_rate":round(a/t*100,2) if t else 0.0,
+                "created_at":b.get("created_at",""),
+                "submitted_by":owner.get("user_id",""),
+                "submitted_name":owner.get("user_name","")})
+        return jsonify(result)
+    if MASTER_DB.exists():
+        try:
+            conn=sqlite3.connect(f"file:{MASTER_DB}?mode=ro",uri=True)
+            conn.row_factory=sqlite3.Row
+            if owned is not None:
+                ph=",".join("?"*len(owned)) if owned else "NULL"
+                rows=conn.execute(
+                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at "
+                    f"FROM batches WHERE id IN ({ph}) ORDER BY created_at DESC LIMIT 50",list(owned)).fetchall()
+            else:
+                rows=conn.execute(
+                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at "
+                    "FROM batches ORDER BY created_at DESC LIMIT 50").fetchall()
+            conn.close()
+            result=[]
+            for r in rows:
+                d=dict(r); t=d.get("total_targets",0) or 0; a=d.get("alive_targets",0) or 0
+                d["hit_rate"]=round(a/t*100,2) if t else 0.0
+                owner=ownership_map.get(d.get("id",""),{})
+                d["submitted_by"]=owner.get("user_id","")
+                d["submitted_name"]=owner.get("user_name","")
+                result.append(d)
+            return jsonify(result)
+        except Exception as e: return jsonify({"error":str(e)}),500
+    return jsonify([])
+
+@app.route("/api/scanner/health")
+def api_scanner_health():
+    u=_current_user(); cfg=_get_cfg(u["user_id"]) if u else DEFAULT_CONFIG
+    stats=_scanner_get("/api/stats",cfg)
+    if stats is not None: return jsonify({"status":"ok","stats":stats})
+    return jsonify({"status":"unreachable","scanner_api":cfg["scanner_api"]})
+
+@app.route("/api/download")
+@login_required
+def api_download():
+    raw=request.args.get("path","").strip()
+    if not raw: return jsonify({"error":"缺少 path 参数"}),400
+    p=Path(raw) if Path(raw).is_absolute() else BASE_DIR/raw
+    try: p=p.resolve()
+    except: return jsonify({"error":"路径无效"}),400
+    allowed_roots=[BASE_DIR.resolve(),Path("/tmp").resolve(),
+                   UPLOAD_DIR.resolve(),DOWNLOAD_DIR.resolve()]
+    if not any(str(p).startswith(str(r)) for r in allowed_roots):
+        return jsonify({"error":"不允许访问该路径"}),403
+    if not p.exists() or not p.is_file(): return jsonify({"error":f"文件不存在: {p}"}),404
+    if g.user["role"]!="admin":
+        with _db() as conn:
+            row=conn.execute("SELECT user_id FROM user_files WHERE file_path=?",(str(p),)).fetchone()
+        if not row or row["user_id"]!=g.user["user_id"]:
+            return jsonify({"error":"无权限下载此文件"}),403
+    return send_file(str(p),as_attachment=True,download_name=p.name)
+
+@app.route("/api/files")
+@login_required
+def api_files():
+    uid=g.user["user_id"]; is_admin=g.user["role"]=="admin"
+    with _db() as conn:
+        if is_admin:
+            rows=conn.execute(
+                "SELECT f.file_path,f.file_name,f.file_size,f.created_at,f.user_id,"
+                "u.name AS user_name FROM user_files f "
+                "LEFT JOIN users u ON f.user_id=u.user_id ORDER BY f.created_at DESC").fetchall()
+        else:
+            rows=conn.execute(
+                "SELECT file_path,file_name,file_size,created_at,user_id,'' AS user_name "
+                "FROM user_files WHERE user_id=? ORDER BY created_at DESC",(uid,)).fetchall()
+    result=[]
+    for r in rows:
+        try: sz=Path(r["file_path"]).stat().st_size
+        except: sz=r["file_size"] or 0
+        result.append({"name":r["file_name"],"path":r["file_path"],"size":sz,
+            "created_at":r["created_at"],"user_id":r["user_id"],"user_name":r["user_name"] or r["user_id"]})
+    return jsonify(result)
+
+@app.route("/api/admin/chat_logs")
+@admin_required
+def api_admin_chat_logs():
+    """查询指定用户在时间区间内的对话记录（JSON 预览）"""
+    uid    = request.args.get("user_id","").strip()
+    start  = request.args.get("start","").strip()   # YYYY-MM-DD
+    end    = request.args.get("end","").strip()     # YYYY-MM-DD
+    if not uid: return jsonify({"error":"缺少 user_id"}),400
+    conds  = ["user_id=?"]
+    params: list = [uid]
+    if start:
+        conds.append("created_at >= ?"); params.append(start+" 00:00:00")
+    if end:
+        conds.append("created_at <= ?"); params.append(end+" 23:59:59")
+    where  = " AND ".join(conds)
+    with _db() as conn:
+        rows = conn.execute(
+            f"SELECT role,content,tool_calls,created_at FROM chat_history "
+            f"WHERE {where} ORDER BY id ASC", params
+        ).fetchall()
+    result = []
+    for r in rows:
+        try: tc = json.loads(r["tool_calls"] or "[]")
+        except: tc = []
+        result.append({"role":r["role"],"content":r["content"],
+                        "tool_calls":tc,"created_at":r["created_at"]})
+    return jsonify(result)
+
+@app.route("/api/admin/chat_logs/download")
+@admin_required
+def api_admin_chat_logs_download():
+    """将指定用户在时间区间内的对话记录导出为 TXT 文件"""
+    uid   = request.args.get("user_id","").strip()
+    start = request.args.get("start","").strip()
+    end   = request.args.get("end","").strip()
+    if not uid: return jsonify({"error":"缺少 user_id"}),400
+    # 获取用户名
+    with _db() as conn:
+        urow = conn.execute("SELECT name FROM users WHERE user_id=?",(uid,)).fetchone()
+        conds  = ["user_id=?"]
+        params: list = [uid]
+        if start:
+            conds.append("created_at >= ?"); params.append(start+" 00:00:00")
+        if end:
+            conds.append("created_at <= ?"); params.append(end+" 23:59:59")
+        where = " AND ".join(conds)
+        rows = conn.execute(
+            f"SELECT role,content,tool_calls,created_at FROM chat_history "
+            f"WHERE {where} ORDER BY id ASC", params
+        ).fetchall()
+    uname = urow["name"] if urow else uid
+    lines = [
+        f"===== 对话记录导出 =====",
+        f"用户：{uname} ({uid})",
+        f"时间范围：{start or '不限'} ~ {end or '不限'}",
+        f"共 {len(rows)} 条消息",
+        f"导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "="*40, "",
+    ]
+    for r in rows:
+        role_label = "【用户】" if r["role"]=="human" else "【AI】"
+        lines.append(f"[{r['created_at']}] {role_label}")
+        lines.append(r["content"])
+        try:
+            tc = json.loads(r["tool_calls"] or "[]")
+            if tc: lines.append(f"  ⚡ 调用工具：{', '.join(tc)}")
+        except: pass
+        lines.append("")
+    content = "\n".join(lines).encode("utf-8")
+    fname   = f"chat_{uid}_{start or 'all'}_{end or 'all'}.txt"
+    from flask import Response
+    return Response(content, mimetype="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+@app.route("/api/admin/chat_users")
+@admin_required
+def api_admin_chat_users():
+    """列出有对话记录的用户及消息数"""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT ch.user_id, u.name, COUNT(*) AS msg_count, "
+            "  MIN(ch.created_at) AS first_at, MAX(ch.created_at) AS last_at "
+            "FROM chat_history ch LEFT JOIN users u ON ch.user_id=u.user_id "
+            "GROUP BY ch.user_id ORDER BY last_at DESC"
+        ).fetchall()
+    return jsonify([dict(r) for r in rows])
+@login_required
+def api_batch_download(batch_id: str):
+    """代理 gravity-scanner /api/batch/:id/txt，下载存活 IP 列表"""
+    uid = g.user["user_id"]; is_admin = g.user["role"] == "admin"
+    if not is_admin:
+        with _db() as conn:
+            row = conn.execute(
+                "SELECT user_id FROM scan_ownership WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+        if not row or row["user_id"] != uid:
+            return jsonify({"error": "无权限下载此批次"}), 403
+    cfg = _get_cfg(uid)
+    base = cfg.get("scanner_api", DEFAULT_CONFIG["scanner_api"])
+    try:
+        with httpx.Client(trust_env=False, timeout=30) as c:
+            r = c.get(f"{base}/api/batch/{batch_id}/txt")
+        if r.status_code == 404:
+            return jsonify({"error": "批次不存在或尚无扫描结果"}), 404
+        if r.status_code != 200:
+            return jsonify({"error": f"Scanner 返回 {r.status_code}"}), 502
+        content = r.content
+        # 若 scanner 返回空，尝试从本地 DB 读取
+        if not content.strip():
+            ips = _get_alive_ips_local(batch_id)
+            content = "\n".join(ips).encode()
+        fname = f"alive_{batch_id[:12]}.txt"
+        from flask import Response
+        return Response(content, mimetype="text/plain",
+                        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+    except Exception as e:
+        # Fallback：从本地批次 DB 读取
+        ips = _get_alive_ips_local(batch_id)
+        if ips:
+            content = "\n".join(ips).encode()
+            fname = f"alive_{batch_id[:12]}.txt"
+            from flask import Response
+            return Response(content, mimetype="text/plain",
+                            headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+        return jsonify({"error": f"无法获取存活地址: {e}"}), 502
+
+def _get_alive_ips_local(batch_id: str) -> list:
+    """从本地 data/batch_<id>.db 读取存活 IP"""
+    db_path = BATCH_DB_DIR / f"batch_{batch_id}.db"
+    if not db_path.exists():
+        # 尝试模糊匹配
+        candidates = list(BATCH_DB_DIR.glob(f"batch_{batch_id[:8]}*.db")) if BATCH_DB_DIR.exists() else []
+        if not candidates:
+            return []
+        db_path = candidates[0]
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT ip FROM scan_results").fetchall()
+        conn.close()
+        return [r["ip"] for r in rows]
+    except Exception:
+        return []
+
+@app.route("/api/scan/queue_list")
+@admin_required
+def api_queue_list():
+    with _pq_lock: return jsonify(list(_pq_meta.values()))
+
+if __name__=="__main__":
+    import sys; sys.path.insert(0,str(AGENT_DIR))
+    init_db()
+    port=int(os.environ.get("PORT",8080))
+    print(f"\n🚀  GravityAgent Web UI 启动中…  http://0.0.0.0:{port}\n")
+    app.run(host="0.0.0.0",port=port,debug=False,threaded=True)

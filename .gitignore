@@ -19,5 +19,15 @@ __pycache__/
 *.tmp
 *.txt.tmp
 
+# 上传/下载目录（运行时生成）
+upload/
+download/
+
+# Flask secret key
+.secret_key
+
+# 根目录下运行时产生的 txt 文件（如 alive_*.txt）
+alive_*.txt
+
 # 环境变量文件
 .env

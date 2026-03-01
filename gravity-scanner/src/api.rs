@@ -148,7 +148,7 @@ async fn upload_batch(
                             chunk.push(ip_str);
                             total_count += 1;
                             
-                            if chunk.len() >= 5000 {
+                            if chunk.len() >= 10000 {
                                 let _ = state_clone.task_queue.send(TaskResponse {
                                     task_id: Some(Uuid::new_v4().to_string()),
                                     batch_id: Some(batch_id_clone.clone()),

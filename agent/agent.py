@@ -312,17 +312,26 @@ def query_org_alive_ips(
     if not all_alive:
         return f"组织 {matched} 暂无存活地址扫描记录。"
 
-    display = all_alive if max_count == 0 else all_alive[:max_count]
+    total = len(all_alive)
 
-    lines = [f"组织 {matched} 存活地址（共 {len(all_alive)} 条）："]
+    # 超过阈值时强制自动保存，避免将海量 IP 塞入 LLM 上下文导致 token 超限
+    AUTO_SAVE_THRESHOLD = 500
+    if total > AUTO_SAVE_THRESHOLD:
+        save_file = True
+
+    # 返回给 LLM 的条数：max_count=0 时使用默认预览上限 100
+    DISPLAY_CAP = max_count if max_count > 0 else 100
+    display = all_alive[:DISPLAY_CAP]
+
+    lines = [f"组织 {matched} 存活地址（共 {total:,} 条）："]
     lines.extend(f"  {ip}" for ip in display)
-    if max_count and len(all_alive) > max_count:
-        lines.append(f"  … 仅展示前 {max_count} 条")
+    if total > DISPLAY_CAP:
+        lines.append(f"  … 共 {total:,} 条，此处仅展示前 {DISPLAY_CAP} 条")
 
     if save_file:
         out_path = BASE_DIR / f"alive_{matched}.txt"
         out_path.write_text("\n".join(all_alive))
-        lines.append(f"\n已保存完整列表到: {out_path}")
+        lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
     return "\n".join(lines)
 
@@ -525,16 +534,25 @@ def get_alive_ips(
     if not ips:
         return f"批次 {batch_id} 暂无存活地址（可能仍在扫描中）。"
 
-    msg_lines = [f"批次 {batch_id} 存活地址（共 {len(ips)} 条）："]
-    for ip in ips[:max_count]:
+    total = len(ips)
+
+    # 超过阈值时强制自动保存
+    AUTO_SAVE_THRESHOLD = 500
+    if total > AUTO_SAVE_THRESHOLD:
+        save_file = True
+
+    # 默认预览 50 条，避免超出 LLM context
+    DISPLAY_CAP = max_count if max_count > 0 else 50
+    msg_lines = [f"批次 {batch_id} 存活地址（共 {total:,} 条）："]
+    for ip in ips[:DISPLAY_CAP]:
         msg_lines.append(f"  {ip}")
-    if len(ips) > max_count:
-        msg_lines.append(f"  … 仅展示前 {max_count} 条")
+    if total > DISPLAY_CAP:
+        msg_lines.append(f"  … 共 {total:,} 条，此处仅展示前 {DISPLAY_CAP} 条")
 
     if save_file:
         out_path = BASE_DIR / f"alive_{batch_id[:8]}.txt"
         out_path.write_text("\n".join(ips))
-        msg_lines.append(f"\n已保存完整列表到: {out_path}")
+        msg_lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
     return "\n".join(msg_lines)
 
@@ -560,7 +578,9 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
 2. 当用户提供 CIDR 网段（含 '/' 的字符串）要求扫描时，调用 submit_scan_prefix；若用户提供混合输入则调用 submit_scan。
 3. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
 4. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
-5. 完成一项任务后，主动询问是否需要进一步操作。
+5. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
+   工具会自动将完整列表保存到文件并返回文件路径，切勿将海量 IP 列表直接输出到对话中。
+6. 完成一项任务后，主动询问是否需要进一步操作。
 """
 
 
