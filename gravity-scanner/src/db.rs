@@ -39,13 +39,21 @@ impl Database {
                 total_targets INTEGER DEFAULT 0,
                 scanned_targets INTEGER DEFAULT 0,
                 alive_targets INTEGER DEFAULT 0,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                submitted_by TEXT NOT NULL DEFAULT 'unknown',
+                priority INTEGER NOT NULL DEFAULT 1
             );
             "#
         )
         .execute(&master_pool)
         .await
         .expect("Failed to init Master DB");
+
+        // 存量数据库迁移：忽略列已存在时的错误
+        let _ = sqlx::query("ALTER TABLE batches ADD COLUMN submitted_by TEXT NOT NULL DEFAULT 'unknown'")
+            .execute(&master_pool).await;
+        let _ = sqlx::query("ALTER TABLE batches ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
+            .execute(&master_pool).await;
 
         Self {
             master_pool,
@@ -100,7 +108,7 @@ impl Database {
     pub async fn create_batch(&self, batch: Batch) -> Result<(), sqlx::Error> {
         let _ = self.get_batch_pool(&batch.id).await?;
         sqlx::query(
-            "INSERT INTO batches (id, name, status, total_targets, scanned_targets, alive_targets, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO batches (id, name, status, total_targets, scanned_targets, alive_targets, created_at, submitted_by, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&batch.id)
         .bind(&batch.name)
@@ -109,6 +117,8 @@ impl Database {
         .bind(batch.scanned_targets)
         .bind(batch.alive_targets)
         .bind(batch.created_at)
+        .bind(&batch.submitted_by)
+        .bind(batch.priority)
         .execute(&self.master_pool)
         .await?;
         Ok(())

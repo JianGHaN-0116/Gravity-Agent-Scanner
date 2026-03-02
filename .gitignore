@@ -22,6 +22,7 @@ __pycache__/
 # 上传/下载目录（运行时生成）
 upload/
 download/
+.vscode/
 
 # Flask secret key
 .secret_key

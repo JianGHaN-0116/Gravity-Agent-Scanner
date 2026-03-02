@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use std::sync::Arc;
 use std::net::SocketAddr;
+use std::collections::HashMap;
 
 mod models;
 mod db;
@@ -35,6 +36,16 @@ enum Commands {
         /// 禁用内置 Agent（仅运行 Master HTTP 服务）
         #[arg(long, default_value_t = false)]
         no_agent: bool,
+        /// 管理员用户名（用于 Web/curl 认证）
+        #[arg(long, default_value = "admin")]
+        username: String,
+        /// 管理员密码（用于 Web/curl 认证）
+        #[arg(long, default_value = "admin123")]
+        password: String,
+        /// 普通用户（格式 username:password，可重复指定多次）
+        /// 例: --user alice:pass1 --user bob:pass2
+        #[arg(long = "user", value_name = "USER:PASS")]
+        users: Vec<String>,
     },
     /// Start the Agent Node (standalone)
     Agent {
@@ -57,15 +68,26 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Master { bind, db_url, concurrency, source_ip, no_agent } => {
+        Commands::Master { bind, db_url, concurrency, source_ip, no_agent, username, password, users } => {
             tracing::info!("Starting Master on {}", bind);
             
             let _ = tokio::fs::create_dir_all("/home/mlnba4090/final/data").await;
 
             let database = db::Database::new(&db_url).await;
             let org_lookup = org_lookup::OrgLookup::load();
+
+            // 解析普通用户列表
+            let mut regular_users: HashMap<String, String> = HashMap::new();
+            for entry in &users {
+                if let Some((u, p)) = entry.splitn(2, ':').collect::<Vec<_>>().as_slice().split_first() {
+                    if let Some(pass) = p.first() {
+                        regular_users.insert(u.to_string(), pass.to_string());
+                    }
+                }
+            }
             
-            let app_state = Arc::new(state::AppState::new(database, org_lookup));
+            println!("🔐 [Auth] Admin: {}  |  Regular users: {}", username, regular_users.len());
+            let app_state = Arc::new(state::AppState::new(database, org_lookup, username, password, regular_users));
             let app = api::create_router(app_state);
             
             let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();

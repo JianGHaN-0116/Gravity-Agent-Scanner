@@ -22,6 +22,8 @@ pub struct Batch {
     pub scanned_targets: i64,
     pub alive_targets: i64,
     pub created_at: NaiveDateTime,
+    pub submitted_by: String,
+    pub priority: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, sqlx::Type, PartialEq)]

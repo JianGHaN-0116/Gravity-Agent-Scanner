@@ -227,13 +227,52 @@
                     >
                         <input type="file" ref="fileInput" class="hidden" @change="handleFileSelect">
                         <i class="ph-duotone ph-file-cloud text-4xl text-cyber-dim mb-2"></i>
-                        <p class="text-sm text-cyber-text" v-if="!uploading">
+                        <p class="text-sm text-cyber-text" v-if="!uploading && !selectedFile">
                             <span class="text-cyber-primary font-bold">Click</span> or Drag File<br>
                             <span class="text-xs text-cyber-dim">(IPv6 List, TXT/CSV)</span>
+                        </p>
+                        <p class="text-sm text-cyber-primary font-bold" v-else-if="!uploading && selectedFile">
+                            <i class="ph-bold ph-file-text mr-1"></i>{{ selectedFile.name }}
+                            <span class="text-xs text-cyber-dim block mt-1">File selected — enter credentials below</span>
                         </p>
                         <div v-else class="flex flex-col items-center">
                             <i class="ph-bold ph-spinner animate-spin text-2xl text-cyber-primary mb-2"></i>
                             <span class="text-xs text-cyber-primary">UPLOADING...</span>
+                        </div>
+                    </div>
+
+                    <!-- 凭据输入区：选中文件后显示 -->
+                    <div v-if="selectedFile && !uploading" class="flex flex-col gap-2 mt-1">
+                        <div class="flex gap-2">
+                            <input
+                                v-model="authUsername"
+                                type="text"
+                                placeholder="USERNAME"
+                                class="flex-1 bg-black/60 border border-cyber-border text-cyber-text text-xs font-mono px-3 py-2 rounded focus:outline-none focus:border-cyber-primary placeholder-cyber-dim"
+                                @keyup.enter="submitUpload"
+                            />
+                            <input
+                                v-model="authPassword"
+                                type="password"
+                                placeholder="PASSWORD"
+                                class="flex-1 bg-black/60 border border-cyber-border text-cyber-text text-xs font-mono px-3 py-2 rounded focus:outline-none focus:border-cyber-primary placeholder-cyber-dim"
+                                @keyup.enter="submitUpload"
+                            />
+                        </div>
+                        <div class="flex gap-2">
+                            <button
+                                @click="submitUpload"
+                                class="flex-1 bg-cyber-primary/20 hover:bg-cyber-primary/40 text-cyber-primary border border-cyber-primary/50 text-xs px-4 py-2 rounded font-bold transition flex items-center justify-center gap-2"
+                            >
+                                <i class="ph-bold ph-lock-key"></i> VERIFY &amp; SUBMIT
+                            </button>
+                            <button
+                                @click="selectedFile = null; authUsername = ''; authPassword = ''"
+                                class="bg-cyber-border/40 hover:bg-cyber-border text-cyber-dim border border-cyber-border text-xs px-3 py-2 rounded transition"
+                                title="Cancel"
+                            >
+                                <i class="ph-bold ph-x"></i>
+                            </button>
                         </div>
                     </div>
                     
@@ -260,8 +299,14 @@
                             
                             <div class="flex justify-between items-start mb-2">
                                 <span class="text-xs font-mono text-cyber-secondary truncate w-32" :title="batch.id">{{ batch.id.split('-')[0] }}...</span>
-                                <div class="flex gap-2">
+                                <div class="flex gap-2 flex-wrap justify-end">
+                                    <span v-if="batch.priority >= 100" class="text-[10px] bg-yellow-900/30 text-yellow-400 px-1.5 py-0.5 rounded border border-yellow-800 font-bold">ADMIN</span>
+                                    <span v-else class="text-[10px] bg-blue-900/30 text-blue-400 px-1.5 py-0.5 rounded border border-blue-800">USER</span>
+                                    <span class="text-[10px] bg-cyber-border/80 text-cyber-dim px-1.5 py-0.5 rounded" :title="'Submitted by: ' + batch.submitted_by">
+                                        <i class="ph-bold ph-user"></i> {{ batch.submitted_by }}
+                                    </span>
                                     <span v-if="batch.status === 'Stopped'" class="text-[10px] bg-red-900/30 text-red-400 px-1.5 py-0.5 rounded border border-red-900">STOPPED</span>
+                                    <span v-else-if="batch.status === 'Completed'" class="text-[10px] bg-green-900/30 text-green-400 px-1.5 py-0.5 rounded border border-green-800">DONE</span>
                                     <span v-else class="text-[10px] bg-cyber-primary/20 text-cyber-primary px-1.5 py-0.5 rounded border border-cyber-primary/30 animate-pulse">RUNNING</span>
                                     <span class="text-[10px] bg-cyber-border px-1.5 py-0.5 rounded text-cyber-text">{{ formatDate(batch.created_at) }}</span>
                                 </div>
@@ -342,6 +387,9 @@
                 const uploadStatus = ref('');
                 const uploadStatusClass = ref('');
                 const fileInput = ref(null);
+                const selectedFile = ref(null);
+                const authUsername = ref('');
+                const authPassword = ref('');
                 const startTime = Date.now();
                 const sessionTime = ref('00:00:00');
                 
@@ -420,35 +468,51 @@
                 // Upload Logic
                 const handleFileSelect = (event) => {
                     const file = event.target.files[0];
-                    if (file) uploadFile(file);
+                    if (file) selectedFile.value = file;
                     event.target.value = '';
                 };
 
                 const handleDrop = (event) => {
                     const file = event.dataTransfer.files[0];
-                    if (file) uploadFile(file);
+                    if (file) selectedFile.value = file;
                 };
 
-                const uploadFile = async (file) => {
+                const submitUpload = () => {
+                    if (!selectedFile.value) return;
+                    if (!authUsername.value || !authPassword.value) {
+                        uploadStatus.value = 'Error: Please enter username and password.';
+                        uploadStatusClass.value = 'text-cyber-danger border-cyber-danger bg-cyber-danger/10';
+                        return;
+                    }
+                    uploadFile(selectedFile.value, authUsername.value, authPassword.value);
+                };
+
+                const uploadFile = async (file, username, password) => {
                     if (uploading.value) return;
                     
                     uploading.value = true;
-                    uploadStatus.value = 'Initializing upload stream...';
+                    uploadStatus.value = 'Verifying credentials and uploading...';
                     uploadStatusClass.value = 'text-cyber-text border-cyber-dim';
 
                     const formData = new FormData();
                     formData.append('file', file);
 
+                    // 将用户名密码编码为 Basic Auth header（内嵌于请求头，不进服务器日志）
+                    const credentials = btoa(`${username}:${password}`);
+
                     try {
                         const res = await fetch('/api/batch', {
                             method: 'POST',
+                            headers: { 'Authorization': `Basic ${credentials}` },
                             body: formData
                         });
                         const data = await res.json();
                         
                         if (res.ok) {
-                            uploadStatus.value = 'Upload accepted! Processing in background.';
+                            uploadStatus.value = 'Verified! Upload accepted. Processing in background.';
                             uploadStatusClass.value = 'text-cyber-primary border-cyber-primary bg-cyber-primary/10';
+                            selectedFile.value = null;
+                            // 保留凭据以便 Stop / Download 使用
                             fetchBatches();
                         } else {
                             throw new Error(data.error || 'Upload failed');
@@ -459,23 +523,53 @@
                     } finally {
                         uploading.value = false;
                         setTimeout(() => { 
-                            if (!uploadStatus.value.includes('Error')) uploadStatus.value = ''; 
+                            if (uploadStatus.value && !uploadStatus.value.includes('Error')) uploadStatus.value = ''; 
                         }, 3000);
                     }
                 };
 
                 const emergencyStop = async () => {
                     if (!confirm("⚠️ WARNING: This will drop all pending tasks and stop all batches. Continue?")) return;
+                    if (!authUsername.value || !authPassword.value) {
+                        alert('Please enter admin credentials in the upload form first.');
+                        return;
+                    }
+                    const credentials = btoa(`${authUsername.value}:${authPassword.value}`);
                     try {
-                        const res = await fetch('/api/stop', { method: 'POST' });
+                        const res = await fetch('/api/stop', {
+                            method: 'POST',
+                            headers: { 'Authorization': `Basic ${credentials}` }
+                        });
                         const data = await res.json();
-                        alert(`🛑 Queue Cleared! Dropped ${data.dropped_tasks} tasks.`);
-                        fetchBatches();
-                    } catch (e) { alert("Error stopping tasks: " + e); }
+                        if (res.ok) {
+                            alert(`🛑 Queue Cleared! Dropped ${data.dropped_tasks} tasks.`);
+                            fetchBatches();
+                        } else {
+                            alert(`Error: ${data.error}`);
+                        }
+                    } catch (e) { alert('Error stopping tasks: ' + e); }
                 };
 
-                const downloadTxt = (batchId) => {
-                    window.location.href = `/api/batch/${batchId}/txt`;
+                const downloadTxt = async (batchId) => {
+                    if (!authUsername.value || !authPassword.value) {
+                        // 未保存凭据时回退到直接跳转
+                        window.location.href = `/api/batch/${batchId}/txt`;
+                        return;
+                    }
+                    const credentials = btoa(`${authUsername.value}:${authPassword.value}`);
+                    try {
+                        const res = await fetch(`/api/batch/${batchId}/txt`, {
+                            headers: { 'Authorization': `Basic ${credentials}` }
+                        });
+                        if (!res.ok) { alert('Download failed: ' + (await res.json()).error); return; }
+                        const blob = await res.blob();
+                        const url  = URL.createObjectURL(blob);
+                        const a    = document.createElement('a');
+                        a.href     = url;
+                        a.download = `alive_ips_${batchId.split('-')[0]}.txt`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                    } catch (e) { alert('Download error: ' + e); }
                 };
 
                 // ⭐ Chart Initialization and Update
@@ -555,9 +649,10 @@
                 return {
                     agents, batches, uploading, uploadStatus, uploadStatusClass,
                     globalPPS, totalScanned, sessionTime, fileInput,
+                    selectedFile, authUsername, authPassword,
                     formatNumber, formatDate, getProgress,
                     getAgentStatusColor, getAgentStatusText, getAgentStatusTextColor,
-                    handleFileSelect, handleDrop,
+                    handleFileSelect, handleDrop, submitUpload,
                     emergencyStop,
                     downloadTxt
                 };
