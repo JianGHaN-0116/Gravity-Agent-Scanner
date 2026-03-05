@@ -308,6 +308,10 @@ input:checked+.slider::before{transform:translateX(16px)}
         <div class="card">
           <div class="card-title">📡 Scanner</div>
           <div class="form-group"><label>Scanner API 地址</label><input type="url" id="cfg-scanner" /></div>
+          <div class="row2">
+            <div class="form-group"><label>Scanner 用户名</label><input type="text" id="cfg-scanner-user" autocomplete="username" /></div>
+            <div class="form-group"><label>Scanner 密码</label><input type="password" id="cfg-scanner-pass" autocomplete="current-password" /></div>
+          </div>
           <div style="display:flex;align-items:center;gap:10px">
             <button class="btn btn-outline btn-sm" onclick="testScanner()">🔍 测试连通性</button>
             <span id="scanner-test-result" style="font-size:12px"></span>
@@ -706,7 +710,13 @@ async function uploadFile(){
     const tokenIv=setInterval(async()=>{
       try{const tr=await fetch(`/api/scan/queue/${curToken}`);const td=await tr.json();
         if(td.batch_id){clearInterval(tokenIv);curBatchId=td.batch_id;pollStatus();pollIv=setInterval(pollStatus,3000);}
-        if(td.status==='failed'){clearInterval(tokenIv);setScanAlert('error','❌ 扫描提交失败');}
+        if(td.status==='failed'){
+          clearInterval(tokenIv);
+          uploadBtn.disabled=false;
+          document.getElementById('upload-status').textContent='提交失败';
+          const reason=td.error?`：${td.error}`:'';
+          setScanAlert('error','❌ 扫描提交失败'+reason);
+        }
       }catch{}
     },1500);
   }catch(e){document.getElementById('upload-status').textContent='上传失败';setScanAlert('error','❌ 网络错误');document.getElementById('scan-result-card').style.display='block';uploadBtn.disabled=false;}
@@ -770,6 +780,8 @@ async function loadConfig(){
     document.getElementById('cfg-key').value='';
     document.getElementById('cfg-key-preview').textContent=d.llm_api_key_display?'当前: '+d.llm_api_key_display:'';
     document.getElementById('cfg-scanner').value=d.scanner_api||'';
+    document.getElementById('cfg-scanner-user').value=d.scanner_user||'';
+    document.getElementById('cfg-scanner-pass').value=d.scanner_password||'';
     document.getElementById('cfg-proxy').value=d.proxy_url||'';
     document.getElementById('cfg-proxy-en').checked=!!d.enable_proxy;
   }catch(e){showCfgAlert('error','加载失败: '+e);}
@@ -778,6 +790,8 @@ async function saveConfig(){
   const p={llm_base_url:document.getElementById('cfg-base').value.trim(),
     llm_model:document.getElementById('cfg-model').value.trim(),
     scanner_api:document.getElementById('cfg-scanner').value.trim(),
+    scanner_user:document.getElementById('cfg-scanner-user').value.trim(),
+    scanner_password:document.getElementById('cfg-scanner-pass').value,
     proxy_url:document.getElementById('cfg-proxy').value.trim(),
     enable_proxy:document.getElementById('cfg-proxy-en').checked};
   const k=document.getElementById('cfg-key').value.trim();if(k)p.llm_api_key=k;

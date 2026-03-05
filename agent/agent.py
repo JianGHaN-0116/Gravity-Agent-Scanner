@@ -38,6 +38,9 @@ MASTER_DB        = BASE_DIR / "master.db"
 BATCH_DB_DIR     = BASE_DIR / "data"
 ORG_MAPPING_FILE = Path(__file__).parent / "org_ipv6_mapping.json"
 SCANNER_API      = "http://127.0.0.1:3000"
+SCANNER_USER     = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
+SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
+SCANNER_TIMEOUT  = 10.0
 
 # LLM 配置
 LLM_API_KEY  = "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"
@@ -66,6 +69,10 @@ def _open_ro(db_path: Path):
 
 
 def _get_all_batches() -> list[dict]:
+    api_data = _scanner_api_get("/api/batch")
+    if isinstance(api_data, list):
+        return [dict(row) for row in api_data]
+
     conn = _open_ro(MASTER_DB)
     if conn is None:
         return []
@@ -77,37 +84,120 @@ def _get_all_batches() -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _get_alive_ips_in_batch(batch_id: str) -> list[str]:
+def _resolve_batch_db_path(batch_id: str) -> Path | None:
     db_path = BATCH_DB_DIR / f"batch_{batch_id}.db"
+    if db_path.exists():
+        return db_path
+    if not BATCH_DB_DIR.exists():
+        return None
+    candidates = sorted(BATCH_DB_DIR.glob(f"batch_{batch_id[:8]}*.db"))
+    return candidates[0] if candidates else None
+
+
+def _query_alive_ips_from_db(db_path: Path) -> list[str]:
     conn = _open_ro(db_path)
     if conn is None:
         return []
     with conn:
-        rows = conn.execute("SELECT ip FROM scan_results").fetchall()
-    return [r["ip"] for r in rows]
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "scan_results" in tables:
+            rows = conn.execute("SELECT DISTINCT ip FROM scan_results").fetchall()
+        elif "service_observations" in tables:
+            rows = conn.execute(
+                "SELECT DISTINCT ip FROM service_observations"
+            ).fetchall()
+        else:
+            rows = []
+    return [r["ip"] for r in rows if r["ip"]]
+
+
+def _get_alive_ips_in_batch(batch_id: str) -> list[str]:
+    txt = _scanner_api_get_text(f"/api/batch/{batch_id}/txt", use_auth=True)
+    if txt:
+        lines = [line.strip() for line in txt.splitlines() if line.strip()]
+        if lines:
+            return list(dict.fromkeys(lines))
+
+    db_path = _resolve_batch_db_path(batch_id)
+    if db_path is None:
+        return []
+    return _query_alive_ips_from_db(db_path)
 
 
 def _get_alive_ips_by_org(org_name: str) -> list[str]:
     """直接从 scanner 各批次 DB 的 org 列查询存活地址（精确匹配）。"""
-    if not BATCH_DB_DIR.exists():
-        return []
     result: list[str] = []
     seen: set[str] = set()
-    for db_file in sorted(BATCH_DB_DIR.glob("batch_*.db")):
-        conn = _open_ro(db_file)
-        if conn is None:
-            continue
-        with conn:
-            # 检查 org 列是否存在（兼容旧 DB）
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(scan_results)").fetchall()}
-            if "org" not in cols:
+
+    if BATCH_DB_DIR.exists():
+        for db_file in sorted(BATCH_DB_DIR.glob("batch_*.db")):
+            conn = _open_ro(db_file)
+            if conn is None:
                 continue
-            rows = conn.execute(
-                "SELECT ip FROM scan_results WHERE org = ?", (org_name,)
-            ).fetchall()
-        for r in rows:
-            ip = r["ip"]
-            if ip not in seen:
+            with conn:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                rows = []
+                if "scan_results" in tables:
+                    cols = {
+                        row[1]
+                        for row in conn.execute(
+                            "PRAGMA table_info(scan_results)"
+                        ).fetchall()
+                    }
+                    if "org" in cols:
+                        rows = conn.execute(
+                            "SELECT DISTINCT ip FROM scan_results WHERE org = ?",
+                            (org_name,),
+                        ).fetchall()
+                if not rows and "service_observations" in tables:
+                    cols = {
+                        row[1]
+                        for row in conn.execute(
+                            "PRAGMA table_info(service_observations)"
+                        ).fetchall()
+                    }
+                    if "org" in cols:
+                        rows = conn.execute(
+                            "SELECT DISTINCT ip FROM service_observations WHERE org = ?",
+                            (org_name,),
+                        ).fetchall()
+            for r in rows:
+                ip = r["ip"]
+                if ip and ip not in seen:
+                    seen.add(ip)
+                    result.append(ip)
+
+    # 分布式部署回退：若本地 data 目录无对应数据，尝试通过 API 拉取并过滤。
+    if result:
+        return result
+    batches = _scanner_api_get("/api/batch")
+    if not isinstance(batches, list):
+        return result
+
+    for b in batches[:200]:
+        bid = b.get("id")
+        if not bid:
+            continue
+        records = _scanner_api_get(f"/api/batch/{bid}/export", use_auth=True, timeout=15.0)
+        if not isinstance(records, list):
+            continue
+        for row in records:
+            if not isinstance(row, dict):
+                continue
+            if row.get("org") != org_name:
+                continue
+            ip = str(row.get("ip") or "").strip()
+            if ip and ip not in seen:
                 seen.add(ip)
                 result.append(ip)
     return result
@@ -142,26 +232,89 @@ def _calc_space(prefixes_info: list[dict]) -> int:
     return total
 
 
-def _scanner_api_get(path: str):
-    import urllib.request
+def _scanner_auth() -> tuple[str, str]:
+    return SCANNER_USER, SCANNER_PASSWORD
+
+
+def _scanner_api_get(path: str, use_auth: bool = False, timeout: float = SCANNER_TIMEOUT):
     try:
-        with urllib.request.urlopen(f"{SCANNER_API}{path}", timeout=5) as r:
-            return json.loads(r.read())
+        auth = _scanner_auth() if use_auth else None
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.get(f"{SCANNER_API}{path}", auth=auth)
+        resp.raise_for_status()
+        return resp.json()
     except Exception:
         return None
 
 
-def _submit_batch_file(file_path: str) -> str | None:
-    """调用 curl 上传文件，等价于: curl -X POST .../api/batch -F 'file=@<path>'"""
-    cmd = ["curl", "-s", "-X", "POST",
-           f"{SCANNER_API}/api/batch",
-           "-F", f"file=@{file_path}"]
+def _scanner_api_get_text(path: str, use_auth: bool = False, timeout: float = SCANNER_TIMEOUT) -> str | None:
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        resp = json.loads(result.stdout)
-        return resp.get("batch_id")
+        auth = _scanner_auth() if use_auth else None
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.get(f"{SCANNER_API}{path}", auth=auth)
+        if resp.status_code != 200:
+            return None
+        text = (resp.text or "").strip()
+        return text if text else None
     except Exception:
         return None
+
+
+def _submit_batch_file(file_path: str) -> tuple[str | None, str | None]:
+    """
+    通过 curl 提交批次文件到 gravity-scanner。
+    scanner 的 /api/batch 会校验 Basic Auth，并在失败时返回 {"error": "..."}。
+    返回值：(batch_id, error_message)。
+    """
+    if not Path(file_path).is_file():
+        return None, f"提交文件不存在: {file_path}"
+
+    user, password = _scanner_auth()
+    cmd = [
+        "curl", "-sS",
+        "--connect-timeout", "5",
+        "--max-time", "120",
+        "--retry", "2",
+        "--retry-delay", "1",
+        "--retry-connrefused",
+        "-H", "Accept: application/json",
+        "-X", "POST",
+        f"{SCANNER_API}/api/batch",
+        "-u", f"{user}:{password}",
+        "-F", f"file=@{file_path}",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None, "上传超时（60s），请检查网络或 Scanner 负载。"
+    except Exception as e:
+        return None, f"调用 curl 异常: {e}"
+
+    stdout = (result.stdout or "").strip()
+    stderr = (result.stderr or "").strip()
+
+    if stdout:
+        try:
+            resp = json.loads(stdout)
+        except json.JSONDecodeError:
+            resp = None
+    else:
+        resp = None
+
+    if isinstance(resp, dict):
+        batch_id = resp.get("batch_id")
+        if batch_id:
+            return str(batch_id), None
+        if resp.get("error"):
+            return None, f"Scanner 拒绝提交: {resp['error']}"
+
+    if result.returncode != 0:
+        detail = stderr or stdout or f"curl exit code {result.returncode}"
+        return None, f"curl 请求失败: {detail}"
+
+    if stdout:
+        return None, f"Scanner 返回无法识别的响应: {stdout}"
+    return None, "Scanner 未返回内容，请检查服务日志。"
 
 
 def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[list[str], str]:
@@ -387,7 +540,7 @@ def submit_scan(
         count = len(final_ips)
         use_tmp = True
 
-    batch_id = _submit_batch_file(file_path)
+    batch_id, submit_error = _submit_batch_file(file_path)
 
     if use_tmp:
         try:
@@ -396,7 +549,7 @@ def submit_scan(
             pass
 
     if not batch_id:
-        return "提交失败，请检查 Scanner 日志。"
+        return f"提交失败：{submit_error or '请检查 Scanner 日志。'}"
 
     notes_str = ("\n" + "\n".join(f"  • {n}" for n in expand_notes)) if expand_notes else ""
     return (
@@ -480,14 +633,14 @@ def submit_scan_prefix(
     tmp.flush()
     file_path = tmp.name
 
-    batch_id = _submit_batch_file(file_path)
+    batch_id, submit_error = _submit_batch_file(file_path)
     try:
         os.unlink(file_path)
     except OSError:
         pass
 
     if not batch_id:
-        return "提交失败，请检查 Scanner 日志。"
+        return f"提交失败：{submit_error or '请检查 Scanner 日志。'}"
 
     notes_str = "\n".join(f"  • {n}" for n in notes)
     return (
@@ -509,11 +662,15 @@ def get_batch_status(
         batches = _get_all_batches()
 
     for b in batches:
-        bid = b.get("id", "")
-        if bid == batch_id or bid.startswith(batch_id[:8]):
+        bid = str(b.get("id", ""))
+        if not bid:
+            continue
+        status_raw = str(b.get("status", "unknown"))
+        status = status_raw.lower()
+        if bid == batch_id or bid.startswith(batch_id):
             return (
                 f"批次 {b['id']}\n"
-                f"状态    : {b['status']}\n"
+                f"状态    : {status_raw} ({status})\n"
                 f"总目标  : {b.get('total_targets', '?')}\n"
                 f"已扫描  : {b.get('scanned_targets', '?')}\n"
                 f"存活数  : {b.get('alive_targets', '?')}\n"

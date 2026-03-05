@@ -1,6 +1,6 @@
+use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
-use std::collections::HashMap;
 
 const ORG_MAPPING_PATH: &str = "/home/mlnba4090/final/agent/org_ipv6_mapping.json";
 
@@ -9,17 +9,31 @@ const FALLBACK_PREFIX_LEN: u8 = 16;
 
 struct PrefixRecord {
     network: u128,
-    mask: u128,
     prefix_len: u8,
     org: String,
 }
 
+struct PrefixBucket {
+    prefix_len: u8,
+    mask: u128,
+    table: HashMap<u128, String>,
+}
+
 /// 基于 org_ipv6_mapping.json 的 IPv6 组织归属查询器
 pub struct OrgLookup {
-    /// 精确记录，按 prefix_len 降序（最长前缀优先）
-    records: Vec<PrefixRecord>,
+    /// 精确前缀索引（按 prefix_len 降序），lookup 时复杂度约为 O(前缀长度种类)
+    prefix_buckets: Vec<PrefixBucket>,
     /// /16 粒度模糊回退表：/16 网络号 → org（原始前缀最长的 org 胜出）
     fallback_16: HashMap<u128, String>,
+}
+
+#[inline]
+fn mask_from_prefix_len(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        !0u128 << (128 - prefix_len)
+    }
 }
 
 impl OrgLookup {
@@ -33,20 +47,33 @@ impl OrgLookup {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("⚠️  [OrgLookup] 无法读取映射文件 {}: {}. 组织归属将全部标记为 Unknown", path, e);
-                return Self { records: Vec::new(), fallback_16: HashMap::new() };
+                eprintln!(
+                    "⚠️  [OrgLookup] 无法读取映射文件 {}: {}. 组织归属将全部标记为 Unknown",
+                    path, e
+                );
+                return Self {
+                    prefix_buckets: Vec::new(),
+                    fallback_16: HashMap::new(),
+                };
             }
         };
 
         let map: HashMap<String, serde_json::Value> = match serde_json::from_str(&content) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("⚠️  [OrgLookup] JSON 解析失败: {}. 组织归属将全部标记为 Unknown", e);
-                return Self { records: Vec::new(), fallback_16: HashMap::new() };
+                eprintln!(
+                    "⚠️  [OrgLookup] JSON 解析失败: {}. 组织归属将全部标记为 Unknown",
+                    e
+                );
+                return Self {
+                    prefix_buckets: Vec::new(),
+                    fallback_16: HashMap::new(),
+                };
             }
         };
 
         let mut records: Vec<PrefixRecord> = Vec::new();
+        let mut exact_table_by_len: HashMap<u8, HashMap<u128, String>> = HashMap::new();
 
         for (org_name, entry) in &map {
             // 跳过注释字段
@@ -75,23 +102,31 @@ impl OrgLookup {
                     Ok(l) => l,
                     Err(_) => continue,
                 };
-                let mask: u128 = if prefix_len == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - prefix_len)
-                };
+                let mask = mask_from_prefix_len(prefix_len);
                 let network = u128::from(addr) & mask;
                 records.push(PrefixRecord {
                     network,
-                    mask,
                     prefix_len,
                     org: org_name.clone(),
                 });
+                // 同一 (prefix_len, network) 若有冲突，保持首个组织，避免频繁覆盖抖动。
+                exact_table_by_len
+                    .entry(prefix_len)
+                    .or_default()
+                    .entry(network)
+                    .or_insert_with(|| org_name.clone());
             }
         }
 
-        // 按前缀长度从大到小排序，优先匹配最精确的前缀
-        records.sort_by(|a, b| b.prefix_len.cmp(&a.prefix_len));
+        let mut prefix_buckets: Vec<PrefixBucket> = exact_table_by_len
+            .into_iter()
+            .map(|(prefix_len, table)| PrefixBucket {
+                prefix_len,
+                mask: mask_from_prefix_len(prefix_len),
+                table,
+            })
+            .collect();
+        prefix_buckets.sort_by(|a, b| b.prefix_len.cmp(&a.prefix_len));
 
         // ── 构建 /16 模糊回退表 ──────────────────────────────────────
         // 对每个 /16 块：若多个 org 的前缀落在同一 /16，原始前缀最长的 org 胜出
@@ -109,16 +144,21 @@ impl OrgLookup {
             .into_iter()
             .map(|(net16, (_, org))| (net16, org))
             .collect();
+        let exact_entries: usize = prefix_buckets.iter().map(|b| b.table.len()).sum();
 
         println!(
-            "✅ [OrgLookup] 已加载 {} 条精确前缀记录 + {} 条 /{} 模糊回退记录，来源: {}",
-            records.len(),
+            "✅ [OrgLookup] 已加载 {} 条精确前缀索引（{} 个长度桶） + {} 条 /{} 模糊回退记录，来源: {}",
+            exact_entries,
+            prefix_buckets.len(),
             fallback_16.len(),
             FALLBACK_PREFIX_LEN,
             path
         );
 
-        Self { records, fallback_16 }
+        Self {
+            prefix_buckets,
+            fallback_16,
+        }
     }
 
     /// 查询 IPv6 地址所属组织。
@@ -130,10 +170,11 @@ impl OrgLookup {
         };
         let ip_num = u128::from(addr);
 
-        // 第一阶段：精确最长前缀匹配
-        for record in &self.records {
-            if ip_num & record.mask == record.network {
-                return record.org.clone();
+        // 第一阶段：按 prefix_len 降序做哈希索引匹配
+        for bucket in &self.prefix_buckets {
+            let network = ip_num & bucket.mask;
+            if let Some(org) = bucket.table.get(&network) {
+                return org.clone();
             }
         }
 

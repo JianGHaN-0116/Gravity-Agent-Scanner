@@ -20,6 +20,12 @@ AGENT_DIR    = Path(__file__).parent
 USERS_DB     = AGENT_DIR / "users.db"
 UPLOAD_DIR   = BASE_DIR / "upload"
 DOWNLOAD_DIR = BASE_DIR / "download"
+SCANNER_USER_DEFAULT = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
+SCANNER_PASSWORD_DEFAULT = os.getenv("SCANNER_PASSWORD", "admin123")
+BUILTIN_ADMINS = [
+    ("admin", "管理员", "admin123"),
+    ("realtime", "实时管理员", "realtime"),
+]
 
 # 文件大小限制
 MAX_SIZE_ADMIN = 10 * 1024 ** 3   # 10 GB
@@ -30,6 +36,8 @@ DEFAULT_CONFIG = {
     "llm_base_url": "https://integrate.api.nvidia.com/v1",
     "llm_model":    "z-ai/glm4.7",
     "scanner_api":  "http://127.0.0.1:3000",
+    "scanner_user": SCANNER_USER_DEFAULT,
+    "scanner_password": SCANNER_PASSWORD_DEFAULT,
     "proxy_url":    "http://127.0.0.1:7890",
     "enable_proxy": True,
 }
@@ -93,22 +101,61 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
         """)
-    _ensure_admin()
+    _ensure_admin_accounts()
 
 def _sha256(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
-def _ensure_admin():
+def _ensure_admin_accounts():
+    """
+    确保内置管理员账号存在。
+    - 保留默认 admin/admin123（兼容旧使用习惯）
+    - 新增 realtime/realtime（用户要求）
+    """
     with _db() as conn:
-        if conn.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
-            return
-        conn.execute(
-            "INSERT INTO users (user_id,name,password_hash,role,status) VALUES (?,?,?,?,?)",
-            ("admin","管理员",_sha256("admin123"),"admin","active"),
-        )
-    print("\n⚙  首次启动 — 默认管理员账号已创建")
-    print("   用户名: admin  /  初始密码: admin123")
-    print("   请登录后立即修改密码！\n")
+        for user_id, name, password in BUILTIN_ADMINS:
+            row = conn.execute(
+                "SELECT user_id FROM users WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+            if row:
+                # 对内置管理员做强制对齐，确保角色与优先级语义稳定。
+                conn.execute(
+                    "UPDATE users SET name=?, password_hash=?, role='admin', status='active' WHERE user_id=?",
+                    (name, _sha256(password), user_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO users (user_id,name,password_hash,role,status) VALUES (?,?,?,?,?)",
+                    (user_id, name, _sha256(password), "admin", "active"),
+                )
+
+    print("\n⚙  内置管理员账号已就绪")
+    print("   admin / admin123")
+    print("   realtime / realtime\n")
+
+def _builtin_admin_match(user_id: str, password: str) -> tuple[bool, str]:
+    for uid, name, pwd in BUILTIN_ADMINS:
+        if user_id == uid and password == pwd:
+            return True, name
+    return False, ""
+
+def _upsert_admin_user(user_id: str, name: str, password: str):
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM users WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET name=?, password_hash=?, role='admin', status='active' WHERE user_id=?",
+                (name, _sha256(password), user_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO users (user_id,name,password_hash,role,status) VALUES (?,?,?,?,?)",
+                (user_id, name, _sha256(password), "admin", "active"),
+            )
 
 # ── Auth ──────────────────────────────────────────────────────
 
@@ -171,7 +218,10 @@ def _build_agent(uid: str):
     proxy = cfg["proxy_url"] if cfg.get("enable_proxy") else None
     hc    = httpx.Client(proxy=proxy)      if proxy else httpx.Client(trust_env=False)
     ahc   = httpx.AsyncClient(proxy=proxy) if proxy else httpx.AsyncClient(trust_env=False)
-    am.SCANNER_API=cfg["scanner_api"]; am.LLM_API_KEY=cfg["llm_api_key"]
+    am.SCANNER_API=cfg["scanner_api"]
+    am.SCANNER_USER=cfg.get("scanner_user", SCANNER_USER_DEFAULT)
+    am.SCANNER_PASSWORD=cfg.get("scanner_password", SCANNER_PASSWORD_DEFAULT)
+    am.LLM_API_KEY=cfg["llm_api_key"]
     am.LLM_BASE_URL=cfg["llm_base_url"]; am.LLM_MODEL=cfg["llm_model"]
     llm = ChatOpenAI(model=cfg["llm_model"],temperature=0,api_key=cfg["llm_api_key"],
         base_url=cfg["llm_base_url"],http_client=hc,http_async_client=ahc)
@@ -203,6 +253,7 @@ def _enqueue(uid: str, role: str, fpath: str, count: int) -> str:
         heapq.heappush(_pq, (-pri, time.time(), token, uid, fpath))
         _pq_meta[token] = {"status":"queued","user_id":uid,"priority":pri,
             "submitted_count":count,"batch_id":None,
+            "error":"",
             "queued_at":datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     _pq_event.set()
     return token
@@ -217,13 +268,14 @@ def _scan_worker():
             _,_,token,uid,fpath = item
             with _pq_lock:
                 if token in _pq_meta: _pq_meta[token]["status"]="submitting"
-            batch_id = _do_submit(fpath)
+            batch_id, submit_error = _do_submit(uid, fpath)
             try: os.unlink(fpath)
             except: pass
             with _pq_lock:
                 if token in _pq_meta:
                     _pq_meta[token]["status"]="submitted" if batch_id else "failed"
                     _pq_meta[token]["batch_id"]=batch_id
+                    _pq_meta[token]["error"]=submit_error or ""
             if batch_id:
                 pri = _pq_meta.get(token,{}).get("priority",1)
                 with _db() as conn:
@@ -242,25 +294,84 @@ def _scanner_get(path: str, cfg: dict|None=None) -> dict|list|None:
             return c.get(f"{base}{path}").json()
     except: return None
 
-def _do_submit(fpath: str) -> str|None:
-    base=DEFAULT_CONFIG["scanner_api"]
-    try:
-        with _db() as conn:
-            row=conn.execute("SELECT config_json FROM user_configs WHERE user_id='admin'").fetchone()
-        if row: base=json.loads(row["config_json"]).get("scanner_api",base)
-    except: pass
-    cmd=["curl","-s","-X","POST",f"{base}/api/batch","-F",f"file=@{fpath}"]
-    try:
-        r=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
-        return json.loads(r.stdout).get("batch_id")
-    except: return None
+def _normalize_status(status: str) -> str:
+    s = (status or "").strip().lower()
+    if s in ("running", "completed", "stopped", "failed", "pending"):
+        return s
+    return "unknown"
 
-def _get_batch_info(bid: str) -> dict|None:
-    data=_scanner_get("/api/batch")
+def _do_submit(uid: str, fpath: str) -> tuple[str|None, str|None]:
+    if not Path(fpath).is_file():
+        return None, f"提交文件不存在: {fpath}"
+
+    cfg = _get_cfg(uid)
+    base=cfg.get("scanner_api", DEFAULT_CONFIG["scanner_api"])
+    user=cfg.get("scanner_user", DEFAULT_CONFIG.get("scanner_user", SCANNER_USER_DEFAULT))
+    password=cfg.get("scanner_password", DEFAULT_CONFIG.get("scanner_password", SCANNER_PASSWORD_DEFAULT))
+    try:
+        if not user:
+            user = SCANNER_USER_DEFAULT
+        if not password:
+            password = SCANNER_PASSWORD_DEFAULT
+    except Exception:
+        pass
+
+    cmd=[
+        "curl","-sS",
+        "--connect-timeout","5",
+        "--max-time","120",
+        "--retry","2",
+        "--retry-delay","1",
+        "--retry-connrefused",
+        "-H","Accept: application/json",
+        "-X","POST",
+        f"{base}/api/batch",
+        "-u",f"{user}:{password}",
+        "-F",f"file=@{fpath}",
+    ]
+    try:
+        r=subprocess.run(cmd,capture_output=True,text=True,timeout=60)
+    except subprocess.TimeoutExpired:
+        return None, "上传超时（60s）"
+    except Exception as e:
+        return None, f"调用 curl 异常: {e}"
+
+    out=(r.stdout or "").strip()
+    err=(r.stderr or "").strip()
+
+    data=None
+    if out:
+        try:
+            data=json.loads(out)
+        except json.JSONDecodeError:
+            data=None
+
+    if isinstance(data,dict):
+        bid=data.get("batch_id")
+        if bid:
+            return str(bid), None
+        if data.get("error"):
+            return None, f"Scanner 拒绝提交: {data['error']}"
+
+    if r.returncode != 0:
+        return None, f"curl 请求失败: {err or out or f'exit {r.returncode}'}"
+    if out:
+        return None, f"Scanner 返回无法识别的响应: {out}"
+    return None, "Scanner 未返回内容"
+
+def _get_batch_info(bid: str, cfg: dict|None=None) -> dict|None:
+    data=_scanner_get("/api/batch", cfg)
     if isinstance(data,list):
         for b in data:
             id_=b.get("id","")
-            if id_==bid or id_.startswith(bid[:8]): return b
+            if id_==bid or id_.startswith(bid):
+                submitted_by = str(b.get("submitted_by") or "").strip()
+                return {
+                    **b,
+                    "status_raw": b.get("status", ""),
+                    "status": _normalize_status(str(b.get("status", ""))),
+                    "submitted_by": submitted_by,
+                }
     if MASTER_DB.exists():
         try:
             conn=sqlite3.connect(f"file:{MASTER_DB}?mode=ro",uri=True)
@@ -268,7 +379,11 @@ def _get_batch_info(bid: str) -> dict|None:
             row=conn.execute("SELECT * FROM batches WHERE id=? OR id LIKE ?",
                 (bid,bid[:8]+"%")).fetchone()
             conn.close()
-            if row: return dict(row)
+            if row:
+                d = dict(row)
+                d["status_raw"] = d.get("status", "")
+                d["status"] = _normalize_status(str(d.get("status", "")))
+                return d
         except: pass
     return None
 
@@ -360,6 +475,14 @@ def api_login():
     d=request.get_json(force=True)
     uid=(d.get("user_id") or "").strip(); pw=d.get("password") or ""
     if not uid or not pw: return jsonify({"error":"用户名和密码不能为空"}),400
+
+    # 内置管理员兜底：确保 realtime/admin 在 users 表异常时依然可登录。
+    ok, builtin_name = _builtin_admin_match(uid, pw)
+    if ok:
+        _upsert_admin_user(uid, builtin_name, pw)
+        session.permanent=True; session["user_id"]=uid
+        return jsonify({"user_id":uid,"name":builtin_name,"role":"admin"})
+
     with _db() as conn:
         row=conn.execute(
             "SELECT user_id,name,role,status,password_hash FROM users WHERE user_id=?",(uid,)
@@ -479,7 +602,7 @@ def api_config_get():
 @login_required
 def api_config_set():
     d=request.get_json(force=True); uid=g.user["user_id"]
-    allowed={"llm_api_key","llm_base_url","llm_model","scanner_api","proxy_url","enable_proxy"}
+    allowed={"llm_api_key","llm_base_url","llm_model","scanner_api","scanner_user","scanner_password","proxy_url","enable_proxy"}
     cfg=_get_cfg(uid)
     for k,v in d.items():
         if k in allowed: cfg[k]=v
@@ -586,16 +709,23 @@ def api_scan_queue(token):
 @app.route("/api/scan/status/<batch_id>")
 @login_required
 def api_scan_status(batch_id):
+    cfg = _get_cfg(g.user["user_id"])
+    info=_get_batch_info(batch_id, cfg)
+    if not info: return jsonify({"error":f"未找到批次 {batch_id}"}),404
     if g.user["role"]!="admin":
+        uid = g.user["user_id"]
+        owned_ok = False
         with _db() as conn:
             row=conn.execute("SELECT user_id FROM scan_ownership WHERE batch_id=?",(batch_id,)).fetchone()
-        if not row or row["user_id"]!=g.user["user_id"]:
+            owned_ok = bool(row and row["user_id"]==uid)
+        submitted_by = str(info.get("submitted_by") or "")
+        if not owned_ok and submitted_by != uid:
             return jsonify({"error":"无权限访问此批次"}),403
-    info=_get_batch_info(batch_id)
-    if not info: return jsonify({"error":f"未找到批次 {batch_id}"}),404
     t=info.get("total_targets",0) or 0; s=info.get("scanned_targets",0) or 0; a=info.get("alive_targets",0) or 0
     return jsonify({"batch_id":batch_id,"status":info.get("status","unknown"),
+        "status_raw": info.get("status_raw", info.get("status", "")),
         "total_targets":t,"scanned_targets":s,"alive_targets":a,
+        "submitted_by": info.get("submitted_by",""),
         "hit_rate":round(a/t*100,2) if t else 0.0,
         "progress":round(s/t*100,1) if t else 0.0,"created_at":info.get("created_at","")})
 
@@ -603,6 +733,7 @@ def api_scan_status(batch_id):
 @login_required
 def api_scan_batches():
     uid=g.user["user_id"]; is_admin=g.user["role"]=="admin"
+    cfg = _get_cfg(uid)
     if not is_admin:
         with _db() as conn:
             owned={r["batch_id"] for r in conn.execute(
@@ -617,20 +748,30 @@ def api_scan_batches():
                 "FROM scan_ownership so LEFT JOIN users u ON so.user_id=u.user_id"
             ).fetchall()
         }
-    data=_scanner_get("/api/batch")
+        user_name_map = {
+            r["user_id"]: (r["name"] or r["user_id"])
+            for r in conn.execute("SELECT user_id,name FROM users").fetchall()
+        }
+    data=_scanner_get("/api/batch", cfg)
     if isinstance(data,list):
         result=[]
         for b in data:
             bid=b.get("id","")
-            if owned is not None and bid not in owned: continue
-            t=b.get("total_targets",0) or 0; a=b.get("alive_targets",0) or 0
             owner=ownership_map.get(bid,{})
-            result.append({"id":bid,"name":b.get("name",""),"status":b.get("status",""),
+            submitted_uid = str(b.get("submitted_by") or "").strip()
+            if not submitted_uid or submitted_uid.lower() == "unknown":
+                submitted_uid = str(owner.get("user_id") or "").strip()
+            if owned is not None and (bid not in owned and submitted_uid != uid): continue
+            t=b.get("total_targets",0) or 0; a=b.get("alive_targets",0) or 0
+            submitted_name = owner.get("user_name") or user_name_map.get(submitted_uid, submitted_uid)
+            result.append({"id":bid,"name":b.get("name",""),
+                "status_raw": b.get("status",""),
+                "status": _normalize_status(str(b.get("status",""))),
                 "total_targets":t,"scanned_targets":b.get("scanned_targets",0),
                 "alive_targets":a,"hit_rate":round(a/t*100,2) if t else 0.0,
                 "created_at":b.get("created_at",""),
-                "submitted_by":owner.get("user_id",""),
-                "submitted_name":owner.get("user_name","")})
+                "submitted_by":submitted_uid,
+                "submitted_name":submitted_name})
         return jsonify(result)
     if MASTER_DB.exists():
         try:
@@ -639,20 +780,27 @@ def api_scan_batches():
             if owned is not None:
                 ph=",".join("?"*len(owned)) if owned else "NULL"
                 rows=conn.execute(
-                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at "
+                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by "
                     f"FROM batches WHERE id IN ({ph}) ORDER BY created_at DESC LIMIT 50",list(owned)).fetchall()
             else:
                 rows=conn.execute(
-                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at "
+                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by "
                     "FROM batches ORDER BY created_at DESC LIMIT 50").fetchall()
             conn.close()
             result=[]
             for r in rows:
                 d=dict(r); t=d.get("total_targets",0) or 0; a=d.get("alive_targets",0) or 0
+                d["status_raw"] = d.get("status","")
+                d["status"] = _normalize_status(str(d.get("status","")))
                 d["hit_rate"]=round(a/t*100,2) if t else 0.0
                 owner=ownership_map.get(d.get("id",""),{})
-                d["submitted_by"]=owner.get("user_id","")
-                d["submitted_name"]=owner.get("user_name","")
+                submitted_uid = str(d.get("submitted_by") or "").strip()
+                if not submitted_uid or submitted_uid.lower() == "unknown":
+                    submitted_uid = str(owner.get("user_id") or "").strip()
+                if owned is not None and (d.get("id","") not in owned and submitted_uid != uid):
+                    continue
+                d["submitted_by"]=submitted_uid
+                d["submitted_name"]=owner.get("user_name") or user_name_map.get(submitted_uid, submitted_uid)
                 result.append(d)
             return jsonify(result)
         except Exception as e: return jsonify({"error":str(e)}),500
@@ -677,7 +825,11 @@ def api_download():
                    UPLOAD_DIR.resolve(),DOWNLOAD_DIR.resolve()]
     if not any(str(p).startswith(str(r)) for r in allowed_roots):
         return jsonify({"error":"不允许访问该路径"}),403
-    if not p.exists() or not p.is_file(): return jsonify({"error":f"文件不存在: {p}"}),404
+    if not p.exists() or not p.is_file():
+        # 清理失效文件索引，避免前端继续显示“幽灵文件”
+        with _db() as conn:
+            conn.execute("DELETE FROM user_files WHERE file_path=?", (str(p),))
+        return jsonify({"error":f"文件不存在: {p}"}),404
     if g.user["role"]!="admin":
         with _db() as conn:
             row=conn.execute("SELECT user_id FROM user_files WHERE file_path=?",(str(p),)).fetchone()
@@ -699,12 +851,24 @@ def api_files():
             rows=conn.execute(
                 "SELECT file_path,file_name,file_size,created_at,user_id,'' AS user_name "
                 "FROM user_files WHERE user_id=? ORDER BY created_at DESC",(uid,)).fetchall()
-    result=[]
-    for r in rows:
-        try: sz=Path(r["file_path"]).stat().st_size
-        except: sz=r["file_size"] or 0
-        result.append({"name":r["file_name"],"path":r["file_path"],"size":sz,
-            "created_at":r["created_at"],"user_id":r["user_id"],"user_name":r["user_name"] or r["user_id"]})
+        result=[]
+        stale_paths: list[str] = []
+        for r in rows:
+            fp = Path(r["file_path"])
+            if not fp.exists() or not fp.is_file():
+                stale_paths.append(r["file_path"])
+                continue
+            try:
+                sz = fp.stat().st_size
+            except OSError:
+                sz = r["file_size"] or 0
+            result.append({"name":r["file_name"],"path":r["file_path"],"size":sz,
+                "created_at":r["created_at"],"user_id":r["user_id"],"user_name":r["user_name"] or r["user_id"]})
+        if stale_paths:
+            conn.executemany(
+                "DELETE FROM user_files WHERE file_path=?",
+                [(p,) for p in stale_paths]
+            )
     return jsonify(result)
 
 @app.route("/api/admin/chat_logs")
@@ -793,35 +957,61 @@ def api_admin_chat_users():
             "GROUP BY ch.user_id ORDER BY last_at DESC"
         ).fetchall()
     return jsonify([dict(r) for r in rows])
+
+@app.route("/api/scan/batch/<batch_id>/download")
 @login_required
 def api_batch_download(batch_id: str):
     """代理 gravity-scanner /api/batch/:id/txt，下载存活 IP 列表"""
     uid = g.user["user_id"]; is_admin = g.user["role"] == "admin"
+    cfg = _get_cfg(uid)
     if not is_admin:
+        info = _get_batch_info(batch_id, cfg)
+        submitted_by = str(info.get("submitted_by") if info else "")
         with _db() as conn:
             row = conn.execute(
                 "SELECT user_id FROM scan_ownership WHERE batch_id=?", (batch_id,)
             ).fetchone()
-        if not row or row["user_id"] != uid:
+        owned_ok = bool(row and row["user_id"] == uid)
+        if not owned_ok and submitted_by != uid:
             return jsonify({"error": "无权限下载此批次"}), 403
-    cfg = _get_cfg(uid)
     base = cfg.get("scanner_api", DEFAULT_CONFIG["scanner_api"])
+    scanner_user = cfg.get("scanner_user", DEFAULT_CONFIG.get("scanner_user", SCANNER_USER_DEFAULT))
+    scanner_password = cfg.get("scanner_password", DEFAULT_CONFIG.get("scanner_password", SCANNER_PASSWORD_DEFAULT))
     try:
         with httpx.Client(trust_env=False, timeout=30) as c:
-            r = c.get(f"{base}/api/batch/{batch_id}/txt")
-        if r.status_code == 404:
-            return jsonify({"error": "批次不存在或尚无扫描结果"}), 404
-        if r.status_code != 200:
-            return jsonify({"error": f"Scanner 返回 {r.status_code}"}), 502
-        content = r.content
-        # 若 scanner 返回空，尝试从本地 DB 读取
-        if not content.strip():
-            ips = _get_alive_ips_local(batch_id)
+            r = c.get(
+                f"{base}/api/batch/{batch_id}/txt",
+                auth=(scanner_user, scanner_password),
+            )
+        if r.status_code == 200:
+            content = r.content
+            # 若 scanner 返回空，尝试从本地 DB 读取
+            if not content.strip():
+                ips = _get_alive_ips_local(batch_id)
+                content = "\n".join(ips).encode()
+            fname = f"alive_{batch_id[:12]}.txt"
+            from flask import Response
+            return Response(content, mimetype="text/plain",
+                            headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+        # Scanner 返回非 200 时，尝试本地 DB 回退
+        ips = _get_alive_ips_local(batch_id)
+        if ips:
             content = "\n".join(ips).encode()
-        fname = f"alive_{batch_id[:12]}.txt"
-        from flask import Response
-        return Response(content, mimetype="text/plain",
-                        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+            fname = f"alive_{batch_id[:12]}.txt"
+            from flask import Response
+            return Response(content, mimetype="text/plain",
+                            headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+        # 无法回退时返回更明确的错误信息
+        detail = ""
+        try:
+            data = r.json()
+            if isinstance(data, dict) and data.get("error"):
+                detail = f": {data['error']}"
+        except Exception:
+            detail = f": {r.text[:200]}" if r.text else ""
+        return jsonify({"error": f"Scanner 返回 {r.status_code}{detail}"}), 502
     except Exception as e:
         # Fallback：从本地批次 DB 读取
         ips = _get_alive_ips_local(batch_id)
@@ -845,9 +1035,22 @@ def _get_alive_ips_local(batch_id: str) -> list:
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT ip FROM scan_results").fetchall()
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "scan_results" in tables:
+            rows = conn.execute("SELECT DISTINCT ip FROM scan_results").fetchall()
+        elif "service_observations" in tables:
+            rows = conn.execute(
+                "SELECT DISTINCT ip FROM service_observations"
+            ).fetchall()
+        else:
+            rows = []
         conn.close()
-        return [r["ip"] for r in rows]
+        return [r["ip"] for r in rows if r["ip"]]
     except Exception:
         return []
 

@@ -1,13 +1,19 @@
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions, SqliteConnectOptions};
-use sqlx::{Row, ConnectOptions}; // ⚠️ 虽然报警告，但保留 ConnectOptions 以防万一，或者像下面这样删除
-// 修正版：
-// use sqlx::Row; 
-use std::str::FromStr;
-use std::sync::Arc;
-use dashmap::DashMap;
 use crate::models::{Batch, ScanResult, SubmitResultRequest};
 use crate::org_lookup::OrgLookup;
+use dashmap::DashMap;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::{QueryBuilder, Row};
+use std::str::FromStr;
+use std::sync::Arc;
 use tokio::fs;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct LeasedTaskBundle {
+    pub lease_id: String,
+    pub batch_id: String,
+    pub targets: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -43,17 +49,50 @@ impl Database {
                 submitted_by TEXT NOT NULL DEFAULT 'unknown',
                 priority INTEGER NOT NULL DEFAULT 1
             );
-            "#
+            "#,
         )
         .execute(&master_pool)
         .await
         .expect("Failed to init Master DB");
 
         // 存量数据库迁移：忽略列已存在时的错误
-        let _ = sqlx::query("ALTER TABLE batches ADD COLUMN submitted_by TEXT NOT NULL DEFAULT 'unknown'")
-            .execute(&master_pool).await;
+        let _ = sqlx::query(
+            "ALTER TABLE batches ADD COLUMN submitted_by TEXT NOT NULL DEFAULT 'unknown'",
+        )
+        .execute(&master_pool)
+        .await;
         let _ = sqlx::query("ALTER TABLE batches ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
-            .execute(&master_pool).await;
+            .execute(&master_pool)
+            .await;
+
+        // 持久化任务队列（支持租约与重试）
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS scan_tasks (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                target_ip TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                lease_id TEXT,
+                lease_owner TEXT,
+                lease_until INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, target_ip)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_tasks_sched
+                ON scan_tasks(status, lease_until, priority, created_at);
+            CREATE INDEX IF NOT EXISTS idx_scan_tasks_batch
+                ON scan_tasks(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_scan_tasks_lease
+                ON scan_tasks(lease_id);
+            "#,
+        )
+        .execute(&master_pool)
+        .await
+        .expect("Failed to init scan_tasks table");
 
         Self {
             master_pool,
@@ -68,7 +107,7 @@ impl Database {
 
         let db_path = format!("/home/mlnba4090/final/data/batch_{}.db", batch_id);
         let url = format!("sqlite:{}", db_path);
-        
+
         let options = SqliteConnectOptions::from_str(&url)
             .map_err(|e| sqlx::Error::Configuration(e.into()))?
             .create_if_missing(true)
@@ -94,9 +133,22 @@ impl Database {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(batch_id, ip)
             );
+            CREATE TABLE IF NOT EXISTS service_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                org TEXT NOT NULL DEFAULT 'Unknown',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, ip, port)
+            );
             CREATE INDEX IF NOT EXISTS idx_ip ON scan_results(ip);
             CREATE INDEX IF NOT EXISTS idx_org ON scan_results(org);
-            "#
+            CREATE INDEX IF NOT EXISTS idx_service_ip ON service_observations(ip);
+            CREATE INDEX IF NOT EXISTS idx_service_org ON service_observations(org);
+            "#,
         )
         .execute(&pool)
         .await?;
@@ -124,9 +176,21 @@ impl Database {
         Ok(())
     }
 
-    pub async fn update_batch_total(&self, batch_id: String, total: i64) -> Result<(), sqlx::Error> {
+    pub async fn update_batch_total(
+        &self,
+        batch_id: String,
+        total: i64,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE batches SET total_targets = ? WHERE id = ?")
             .bind(total)
+            .bind(batch_id)
+            .execute(&self.master_pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_batch_failed(&self, batch_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE batches SET status = 'Failed' WHERE id = ?")
             .bind(batch_id)
             .execute(&self.master_pool)
             .await?;
@@ -140,48 +204,228 @@ impl Database {
         Ok(rows)
     }
 
-    pub async fn save_results(&self, req: &SubmitResultRequest, org_lookup: &OrgLookup) -> Result<(), sqlx::Error> {
+    pub async fn enqueue_targets(
+        &self,
+        batch_id: &str,
+        priority: i64,
+        targets: &[String],
+    ) -> Result<usize, sqlx::Error> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = self.master_pool.begin().await?;
+        let mut inserted = 0usize;
+
+        for chunk in targets.chunks(1000) {
+            let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT OR IGNORE INTO scan_tasks \
+                 (id, batch_id, target_ip, priority, status, lease_until, updated_at) ",
+            );
+            qb.push_values(chunk, |mut b, ip| {
+                b.push_bind(Uuid::new_v4().to_string())
+                    .push_bind(batch_id)
+                    .push_bind(ip)
+                    .push_bind(priority)
+                    .push_bind("pending")
+                    .push_bind(0i64)
+                    .push("CURRENT_TIMESTAMP");
+            });
+            let res = qb.build().execute(&mut *tx).await?;
+            inserted += res.rows_affected() as usize;
+        }
+
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    pub async fn lease_tasks(
+        &self,
+        agent_id: &str,
+        max_targets: usize,
+        lease_seconds: i64,
+    ) -> Result<Option<LeasedTaskBundle>, sqlx::Error> {
+        let max_targets = max_targets.max(1) as i64;
+        let now_ts = chrono::Utc::now().timestamp();
+        let lease_until = now_ts + lease_seconds.max(30);
+
+        let mut tx = self.master_pool.begin().await?;
+
+        let batch_row = sqlx::query(
+            "SELECT batch_id FROM scan_tasks
+             WHERE status = 'pending' OR (status = 'leased' AND lease_until < ?)
+             ORDER BY priority DESC, created_at ASC
+             LIMIT 1",
+        )
+        .bind(now_ts)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = batch_row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let batch_id: String = row.get("batch_id");
+        let lease_id = Uuid::new_v4().to_string();
+
+        sqlx::query(
+            "UPDATE scan_tasks
+             SET status='leased',
+                 lease_id=?,
+                 lease_owner=?,
+                 lease_until=?,
+                 attempts=attempts + 1,
+                 updated_at=CURRENT_TIMESTAMP
+             WHERE id IN (
+                SELECT id FROM scan_tasks
+                WHERE batch_id=?
+                  AND (status='pending' OR (status='leased' AND lease_until < ?))
+                ORDER BY created_at ASC
+                LIMIT ?
+             )",
+        )
+        .bind(&lease_id)
+        .bind(agent_id)
+        .bind(lease_until)
+        .bind(&batch_id)
+        .bind(now_ts)
+        .bind(max_targets)
+        .execute(&mut *tx)
+        .await?;
+
+        let leased_rows = sqlx::query(
+            "SELECT target_ip FROM scan_tasks WHERE lease_id = ? ORDER BY created_at ASC",
+        )
+        .bind(&lease_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        if leased_rows.is_empty() {
+            return Ok(None);
+        }
+        let targets = leased_rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("target_ip"))
+            .collect::<Vec<_>>();
+
+        Ok(Some(LeasedTaskBundle {
+            lease_id,
+            batch_id,
+            targets,
+        }))
+    }
+
+    pub async fn ack_lease(&self, lease_id: &str, agent_id: &str) -> Result<i64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM scan_tasks WHERE lease_id = ? AND lease_owner = ?")
+            .bind(lease_id)
+            .bind(agent_id)
+            .execute(&self.master_pool)
+            .await?;
+        Ok(res.rows_affected() as i64)
+    }
+
+    pub async fn drop_all_pending_tasks(&self) -> Result<i64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM scan_tasks WHERE status IN ('pending','leased')")
+            .execute(&self.master_pool)
+            .await?;
+        Ok(res.rows_affected() as i64)
+    }
+
+    pub async fn save_results(
+        &self,
+        req: &SubmitResultRequest,
+        org_lookup: &OrgLookup,
+        scanned_count: i64,
+    ) -> Result<(), sqlx::Error> {
         let batch_pool = self.get_batch_pool(&req.batch_id).await?;
 
         if !req.results.is_empty() {
-            let mut inserted_count = 0;
+            // 先落服务级观测，再汇聚为主机级“代表服务”结果。
             let mut tx = batch_pool.begin().await?;
 
+            let mut enriched_results = Vec::with_capacity(req.results.len());
             for res in &req.results {
-                let org = org_lookup.lookup(&res.ip);
-                let result = sqlx::query(
-                    "INSERT OR IGNORE INTO scan_results (batch_id, agent_id, ip, port, latency_ms, org) VALUES (?, ?, ?, ?, ?, ?)"
-                )
-                .bind(&req.batch_id)
-                .bind(&req.agent_id)
-                .bind(&res.ip)
-                .bind(res.port)
-                .bind(res.latency_ms)
-                .bind(&org)
-                .execute(&mut *tx)
-                .await?;
-
-                if result.rows_affected() > 0 {
-                    inserted_count += 1;
-                }
+                enriched_results.push((
+                    res.ip.clone(),
+                    res.port,
+                    res.latency_ms,
+                    org_lookup.lookup(&res.ip),
+                ));
             }
+
+            for chunk in enriched_results.chunks(1000) {
+                let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT OR IGNORE INTO service_observations \
+                     (batch_id, agent_id, ip, port, latency_ms, org) ",
+                );
+                qb.push_values(chunk, |mut b, row| {
+                    b.push_bind(&req.batch_id)
+                        .push_bind(&req.agent_id)
+                        .push_bind(&row.0)
+                        .push_bind(row.1)
+                        .push_bind(row.2)
+                        .push_bind(&row.3);
+                });
+                let _ = qb.build().execute(&mut *tx).await?;
+            }
+
+            // 主机级汇聚：每个 IP 选择最低延迟端口（同延迟取较小端口）
+            let mut host_best = std::collections::HashMap::<String, (u16, i64, String)>::new();
+            for (ip, port, latency_ms, org) in &enriched_results {
+                host_best
+                    .entry(ip.clone())
+                    .and_modify(|best| {
+                        if latency_ms < &best.1 || (latency_ms == &best.1 && port < &best.0) {
+                            *best = (*port, *latency_ms, org.clone());
+                        }
+                    })
+                    .or_insert((*port, *latency_ms, org.clone()));
+            }
+
+            let host_rows: Vec<(String, u16, i64, String)> = host_best
+                .into_iter()
+                .map(|(ip, (port, latency_ms, org))| (ip, port, latency_ms, org))
+                .collect();
+            let mut inserted_hosts = 0i64;
+            for chunk in host_rows.chunks(1000) {
+                let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
+                    "INSERT OR IGNORE INTO scan_results \
+                     (batch_id, agent_id, ip, port, latency_ms, org) ",
+                );
+                qb.push_values(chunk, |mut b, row| {
+                    b.push_bind(&req.batch_id)
+                        .push_bind(&req.agent_id)
+                        .push_bind(&row.0)
+                        .push_bind(row.1)
+                        .push_bind(row.2)
+                        .push_bind(&row.3);
+                });
+                let result = qb.build().execute(&mut *tx).await?;
+                inserted_hosts += result.rows_affected() as i64;
+            }
+
             tx.commit().await?;
 
-            if inserted_count > 0 {
-                let _ = sqlx::query("UPDATE batches SET alive_targets = alive_targets + ? WHERE id = ?")
-                    .bind(inserted_count)
-                    .bind(&req.batch_id)
-                    .execute(&self.master_pool)
-                    .await;
-            }
-        }
-
-        if req.scanned_count > 0 {
-             let _ = sqlx::query("UPDATE batches SET scanned_targets = scanned_targets + ? WHERE id = ?")
-                .bind(req.scanned_count)
+            if inserted_hosts > 0 {
+                let _ = sqlx::query(
+                    "UPDATE batches SET alive_targets = alive_targets + ? WHERE id = ?",
+                )
+                .bind(inserted_hosts)
                 .bind(&req.batch_id)
                 .execute(&self.master_pool)
                 .await;
+            }
+        }
+
+        if scanned_count > 0 {
+            let _ = sqlx::query(
+                "UPDATE batches SET scanned_targets = scanned_targets + ? WHERE id = ?",
+            )
+            .bind(scanned_count)
+            .bind(&req.batch_id)
+            .execute(&self.master_pool)
+            .await;
         }
 
         Ok(())
@@ -189,15 +433,29 @@ impl Database {
 
     pub async fn get_scan_results(&self, batch_id: &str) -> Result<Vec<ScanResult>, sqlx::Error> {
         let pool = self.get_batch_pool(batch_id).await?;
-        let rows = sqlx::query_as::<_, ScanResult>("SELECT * FROM scan_results")
-            .fetch_all(&pool)
-            .await?;
-        Ok(rows)
+        let service_rows = sqlx::query_as::<_, ScanResult>(
+            "SELECT * FROM service_observations WHERE batch_id = ? ORDER BY created_at DESC",
+        )
+        .bind(batch_id)
+        .fetch_all(&pool)
+        .await?;
+        if !service_rows.is_empty() {
+            return Ok(service_rows);
+        }
+
+        // 兼容旧批次：旧库只有 scan_results 主机级数据。
+        let host_rows =
+            sqlx::query_as::<_, ScanResult>("SELECT * FROM scan_results WHERE batch_id = ?")
+                .bind(batch_id)
+                .fetch_all(&pool)
+                .await?;
+        Ok(host_rows)
     }
 
     pub async fn get_alive_ips(&self, batch_id: &str) -> Result<Vec<String>, sqlx::Error> {
         let pool = self.get_batch_pool(batch_id).await?;
-        let rows = sqlx::query("SELECT DISTINCT ip FROM scan_results")
+        let rows = sqlx::query("SELECT DISTINCT ip FROM scan_results WHERE batch_id = ?")
+            .bind(batch_id)
             .fetch_all(&pool)
             .await?;
         let ips = rows.iter().map(|row| row.get("ip")).collect();
@@ -210,7 +468,7 @@ impl Database {
             .await?;
         Ok(())
     }
-    
+
     pub async fn stop_all_batches(&self) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE batches SET status = 'Stopped' WHERE status = 'Running'")
             .execute(&self.master_pool)

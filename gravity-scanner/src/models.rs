@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentHeartbeat {
@@ -46,6 +46,8 @@ pub struct TaskResponse {
 pub struct SubmitResultRequest {
     pub batch_id: String,
     pub agent_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub scanned_count: i64,
     pub results: Vec<ScanResultPayload>,
 }

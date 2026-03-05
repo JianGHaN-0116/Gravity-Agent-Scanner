@@ -1,16 +1,16 @@
 use clap::{Parser, Subcommand};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-use std::sync::Arc;
-use std::net::SocketAddr;
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-mod models;
-mod db;
 mod api;
+mod db;
 mod engine;
+mod models;
+mod org_lookup;
 mod state;
 mod web_assets;
-mod org_lookup;
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -61,16 +61,27 @@ enum Commands {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new("info,gravity_scanner=debug"))
+        .with(tracing_subscriber::EnvFilter::new(
+            "info,gravity_scanner=debug",
+        ))
         .with(tracing_subscriber::fmt::layer())
         .init();
 
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Master { bind, db_url, concurrency, source_ip, no_agent, username, password, users } => {
+        Commands::Master {
+            bind,
+            db_url,
+            concurrency,
+            source_ip,
+            no_agent,
+            username,
+            password,
+            users,
+        } => {
             tracing::info!("Starting Master on {}", bind);
-            
+
             let _ = tokio::fs::create_dir_all("/home/mlnba4090/final/data").await;
 
             let database = db::Database::new(&db_url).await;
@@ -79,41 +90,67 @@ async fn main() {
             // 解析普通用户列表
             let mut regular_users: HashMap<String, String> = HashMap::new();
             for entry in &users {
-                if let Some((u, p)) = entry.splitn(2, ':').collect::<Vec<_>>().as_slice().split_first() {
+                if let Some((u, p)) = entry
+                    .splitn(2, ':')
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                    .split_first()
+                {
                     if let Some(pass) = p.first() {
                         regular_users.insert(u.to_string(), pass.to_string());
                     }
                 }
             }
-            
-            println!("🔐 [Auth] Admin: {}  |  Regular users: {}", username, regular_users.len());
-            let app_state = Arc::new(state::AppState::new(database, org_lookup, username, password, regular_users));
+
+            println!(
+                "🔐 [Auth] Admin: {} + builtin realtime  |  Regular users: {}",
+                username,
+                regular_users.len()
+            );
+            let app_state = Arc::new(state::AppState::new(
+                database,
+                org_lookup,
+                username,
+                password,
+                regular_users,
+            ));
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get().max(2))
+                .unwrap_or(4);
+            app_state.start_result_workers(worker_count);
             let app = api::create_router(app_state);
-            
+
             let listener = tokio::net::TcpListener::bind(&bind).await.unwrap();
-            
+
             println!("✅ Master is Ready. Data Storage: One-DB-Per-Batch (./data/)");
 
             // 自动启动内置 Agent，连接本地 Master
             if !no_agent {
-                let agent_server = format!(
-                    "http://127.0.0.1:{}",
-                    listener.local_addr().unwrap().port()
+                let agent_server =
+                    format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+                println!(
+                    "🤖 [Master] Auto-starting built-in Agent → {}",
+                    agent_server
                 );
-                println!("🤖 [Master] Auto-starting built-in Agent → {}", agent_server);
                 tokio::spawn(async move {
                     // 等待 HTTP 服务就绪
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     engine::run_agent(agent_server, concurrency, source_ip).await;
                 });
             }
-            
+
             axum::serve(
-                listener, 
-                app.into_make_service_with_connect_info::<SocketAddr>()
-            ).await.unwrap();
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         }
-        Commands::Agent { server, concurrency, source_ip } => {
+        Commands::Agent {
+            server,
+            concurrency,
+            source_ip,
+        } => {
             tracing::info!("Starting Agent connecting to {}", server);
             engine::run_agent(server, concurrency, source_ip).await;
         }
