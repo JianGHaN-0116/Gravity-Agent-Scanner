@@ -148,3 +148,16 @@ Web 端支持按用户保存模型与扫描配置，主要字段包括：
 - 不要在代码仓库中保存真实生产 `API Key`
 - 部署时请替换默认管理员密码
 - 建议将 `users.db` 与上传目录纳入备份与访问控制策略
+
+
+## 10. 所用到的公开算法
+### Algorithmic Categories
+* [6Forest: An Ensemble Learning-based Approach to Target Generation for Internet-wide IPv6 Scanning](https://ieeexplore.ieee.org/document/9796925) Tao Yang. `INFOCOM 2022` [[code]](https://github.com/Lab-ANT/6Forest)
+* [6Graph: : A graph-theoretic approach to address pattern mining for Internet-wide IPv6 scanning](https://dl.acm.org/doi/10.1016/j.comnet.2021.108666). Tao Yang. `Computer Networks 2022`[[code]](https://github.com/Lab-ANT/6Graph)
+#### Statistical & Density-based
+* [Entropy/IP: Uncovering Structure in IPv6 Addresses](https://www.entropy-ip.com/2016-v6structures.pdf). Paweł Foremski. `IMC 2016` [[code]](https://github.com/akamai/entropy-ip/)
+### Generation Paradigms
+#### Static Generation
+* Entropy (Entropy/IP)
+* 6Graph
+* 6Forest
