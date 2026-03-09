@@ -18,6 +18,7 @@ __pycache__/
 # 临时文件
 *.tmp
 *.txt.tmp
+*.log
 
 # 上传/下载目录（运行时生成）
 upload/

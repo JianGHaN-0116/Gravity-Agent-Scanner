@@ -71,6 +71,8 @@ input:focus,select:focus,textarea:focus{border-color:#58a6ff}
 .tbl td{padding:7px 11px;border-bottom:1px solid rgba(48,54,61,.5);vertical-align:middle}
 .tbl tr:last-child td{border-bottom:none}
 .tbl tr:hover td{background:rgba(255,255,255,.02)}
+#history-body{transition:opacity .22s ease}
+#history-body.soft-refresh{opacity:.72}
 .badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:12px;font-weight:500}
 .badge-green{background:rgba(35,134,54,.2);color:#3fb950}
 .badge-blue{background:rgba(31,111,235,.2);color:#79c0ff}
@@ -91,6 +93,11 @@ input:focus,select:focus,textarea:focus{border-color:#58a6ff}
 .spinner-dots span:nth-child(2){animation-delay:.15s}
 .spinner-dots span:nth-child(3){animation-delay:.3s}
 @keyframes bounce{0%,80%,100%{transform:scale(1);opacity:.6}40%{transform:scale(1.4);opacity:1}}
+.chat-attach-row{padding:7px 24px 0;border-top:1px solid var(--border);background:var(--surface)}
+.chat-attach-pill{display:inline-flex;align-items:center;gap:7px;max-width:100%;padding:4px 9px;border-radius:14px;font-size:12px;background:rgba(31,111,235,.14);color:#79c0ff;border:1px solid rgba(31,111,235,.3)}
+#chat-attach-name{max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-attach-clear{border:none;background:transparent;color:#79c0ff;cursor:pointer;font-size:12px;line-height:1;padding:0}
+.chat-attach-clear:hover{color:#d2e9ff}
 .chat-foot{padding:12px 24px;border-top:1px solid var(--border);background:var(--surface);display:flex;gap:9px;align-items:flex-end;flex-shrink:0}
 #chat-input{flex:1;resize:none;max-height:110px;min-height:38px;overflow-y:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13.5px;padding:8px 11px;outline:none;line-height:1.5}
 #chat-input:focus{border-color:#58a6ff}
@@ -220,7 +227,16 @@ input:checked+.slider::before{transform:translateX(16px)}
       <div style="display:flex;flex-direction:column;flex:1;overflow:hidden">
         <div class="chat-messages" id="chat-messages">
           <div class="bubble sys">欢迎！可询问：<em>获取 Cloudflare 存活地址</em> 或 <em>扫描 2001:db8::/32</em></div>
-        </div>        <div class="chat-foot">
+        </div>
+        <div class="chat-attach-row" id="chat-attach-row" style="display:none">
+          <span class="chat-attach-pill" id="chat-attach-pill">
+            <span id="chat-attach-name"></span>
+            <button class="chat-attach-clear" onclick="clearChatAttach()" title="移除附件">✕</button>
+          </span>
+        </div>
+        <div class="chat-foot">
+          <input type="file" id="chat-file-input" accept=".txt,.csv,.list,.json,.log" style="display:none" />
+          <button class="btn btn-outline" id="chat-attach-btn" onclick="pickChatFile()" title="添加文件">📎</button>
           <textarea id="chat-input" placeholder="输入消息…（Shift+Enter 换行，Enter 发送）" rows="1"></textarea>
           <button class="btn btn-primary" id="send-btn" onclick="sendChat()">发送</button>
           <button class="btn btn-outline" onclick="resetChat()" title="清空对话">🗑</button>
@@ -513,6 +529,12 @@ function bootApp(){
   checkScanner();
   setInterval(checkScanner,15000);
   if(isAdmin)setInterval(pollPendingCount,30000);
+  // 历史批次页实时刷新（仅在该页激活时执行）
+  if(historyIv)clearInterval(historyIv);
+  historyIv=setInterval(()=>{
+    const active=document.querySelector('.page.active');
+    if(active&&active.id==='page-history')loadHistory({silent:true});
+  },5000);
   loadChatHistory();
 }
 
@@ -546,9 +568,36 @@ async function checkScanner(){
 // ── Chat ──────────────────────────────────────────────────
 const chatMsgs=document.getElementById('chat-messages');
 const chatInput=document.getElementById('chat-input');
+const chatFileInput=document.getElementById('chat-file-input');
+const chatAttachRow=document.getElementById('chat-attach-row');
+const chatAttachName=document.getElementById('chat-attach-name');
 let chatBusy=false;
+let chatAttachFile=null;
 chatInput.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChat();}});
 chatInput.addEventListener('input',function(){this.style.height='auto';this.style.height=Math.min(this.scrollHeight,110)+'px';});
+chatFileInput.addEventListener('change',()=>{if(chatFileInput.files.length)setChatAttach(chatFileInput.files[0]);});
+
+function pickChatFile(){
+  if(chatBusy)return;
+  chatFileInput.click();
+}
+function clearChatAttach(){
+  chatAttachFile=null;
+  chatFileInput.value='';
+  chatAttachName.textContent='';
+  chatAttachRow.style.display='none';
+}
+function setChatAttach(f){
+  const maxMB=(_me&&_me.role==='admin')?10*1024:500;
+  if(f.size>maxMB*1024*1024){
+    appendBubble('sys',`附件过大：${(f.size/1024/1024).toFixed(1)} MB，超过 ${maxMB>=10240?'10 GB':'500 MB'} 限制`);
+    clearChatAttach();
+    return;
+  }
+  chatAttachFile=f;
+  chatAttachName.textContent=`${f.name}（${(f.size/1024).toFixed(1)} KB）`;
+  chatAttachRow.style.display='block';
+}
 
 function appendBubble(role,html,tools){
   const div=document.createElement('div');div.className='bubble '+role;div.innerHTML=html;
@@ -636,22 +685,42 @@ function mdLite(t){
 
 async function sendChat(){
   if(chatBusy)return;
-  const msg=chatInput.value.trim();if(!msg)return;
+  const msg=chatInput.value.trim();
+  if(!msg && !chatAttachFile)return;
   chatBusy=true;document.getElementById('send-btn').disabled=true;
+  document.getElementById('chat-attach-btn').disabled=true;
   chatInput.value='';chatInput.style.height='auto';
-  appendBubble('user',mdLite(msg));const sp=appendSpinner();
+  let attachedPath='';
+  let attachLabel='';
+  const userView = msg || '（已上传文件，请使用该文件进行预测）';
+  let userBubble = userView;
+  let sp=null;
   try{
-    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg})});
-    const d=await r.json();sp.remove();
+    if(chatAttachFile){
+      const form=new FormData();
+      form.append('file',chatAttachFile);
+      const ur=await fetch('/api/chat/upload',{method:'POST',body:form});
+      const ud=await ur.json();
+      if(ud.error){appendBubble('ai','<span style="color:#f85149">⚠ '+mdLite(ud.error)+'</span>');chatBusy=false;document.getElementById('send-btn').disabled=false;document.getElementById('chat-attach-btn').disabled=false;chatInput.focus();return;}
+      attachedPath=ud.file_path||'';
+      attachLabel=ud.file_name||chatAttachFile.name;
+      userBubble += `\n[附件] ${attachLabel}`;
+    }
+    appendBubble('user',mdLite(userBubble));
+    sp=appendSpinner();
+    const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg,attached_file_path:attachedPath})});
+    const d=await r.json();if(sp)sp.remove();
     if(d.error)appendBubble('ai','<span style="color:#f85149">⚠ '+mdLite(d.error)+'</span>');
     else appendBubble('ai',mdLite(d.reply||'（无回复）'),d.tool_calls);
+    clearChatAttach();
     if(document.getElementById('files-panel').classList.contains('open'))loadFiles();
-  }catch(e){sp.remove();appendBubble('ai','<span style="color:#f85149">⚠ 请求失败</span>');}
-  chatBusy=false;document.getElementById('send-btn').disabled=false;chatInput.focus();
+  }catch(e){if(sp)sp.remove();appendBubble('ai','<span style="color:#f85149">⚠ 请求失败</span>');}
+  chatBusy=false;document.getElementById('send-btn').disabled=false;document.getElementById('chat-attach-btn').disabled=false;chatInput.focus();
 }
 async function resetChat(){
   if(!confirm('确认清空当前对话？'))return;
   await fetch('/api/chat/reset',{method:'POST'});
+  clearChatAttach();
   chatMsgs.innerHTML='';appendBubble('sys','对话已重置');
 }
 
@@ -670,7 +739,8 @@ async function loadChatHistory(){
 }
 
 // ── File Upload / Scan ────────────────────────────────────
-let selFile=null,curToken=null,curBatchId=null,pollIv=null;
+let selFile=null,curToken=null,curBatchId=null,pollIv=null,historyIv=null;
+let historyDigest='',historyLoading=false;
 const dropZone=document.getElementById('drop-zone');
 const fileInput=document.getElementById('file-input');
 const uploadBtn=document.getElementById('upload-btn');
@@ -731,25 +801,53 @@ async function refreshStatus(silent){
     document.getElementById('st-rate').textContent=(d.hit_rate||0).toFixed(2)+'%';
     document.getElementById('st-total').textContent=(d.total_targets||0).toLocaleString();
     const pg=d.progress||0;document.getElementById('prog-fill').style.width=pg+'%';document.getElementById('prog-txt').textContent=pg.toFixed(1)+'%';
-    const st={completed:'✅ 扫描完成',running:'🔄 扫描中',pending:'⏳ 等待中',failed:'❌ 失败'};
+    const st={completed:'✅ 扫描 finished',running:'🔄 扫描中',pending:'⏳ 等待中',failed:'❌ 失败',stopped:'⏹ 已停止'};
     document.getElementById('batch-status-label').textContent=(st[d.status]||d.status)+(d.created_at?'  ·  '+d.created_at:'');
-    if(!silent&&d.status==='completed')setScanAlert('success',`✅ 扫描完成！存活 ${d.alive_targets.toLocaleString()} 个，命中率 ${d.hit_rate}%`);
+    if(!silent&&d.status==='completed')setScanAlert('success',`✅ 扫描 finished！存活 ${d.alive_targets.toLocaleString()} 个，命中率 ${d.hit_rate}%`);
     return d;
   }catch{return null;}
 }
 
 // ── History ───────────────────────────────────────────────
-async function loadHistory(){
+function _historyDigest(rows,isAdmin){
+  if(!Array.isArray(rows)||!rows.length)return 'empty';
+  return rows.map(b=>[
+    b.id||'',
+    b.status||'',
+    b.total_targets||0,
+    b.scanned_targets||0,
+    b.alive_targets||0,
+    typeof b.hit_rate==='number'?b.hit_rate.toFixed(4):'',
+    b.created_at||'',
+    isAdmin?(b.submitted_name||b.submitted_by||''):''
+  ].join('|')).join('||');
+}
+
+async function loadHistory(opts){
+  opts=opts||{};
+  const silent=!!opts.silent;
   const tbody=document.getElementById('history-body');
   const isAdmin=_me&&_me.role==='admin';
   const cols=isAdmin?10:9;
-  tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:18px">加载中…</td></tr>`;
+  const hasRows=tbody.querySelector('tr[data-batch-id]');
+  if(historyLoading)return;
+  historyLoading=true;
+  if(!silent||!hasRows){
+    tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:18px">加载中…</td></tr>`;
+  }else{
+    tbody.classList.add('soft-refresh');
+  }
   // 管理员显示"提交者"列
   document.querySelectorAll('#history-tbl .col-submitter').forEach(el=>el.style.display=isAdmin?'':'none');
   try{
     const rows=await(await fetch('/api/scan/batches')).json();
+    if(!Array.isArray(rows))throw new Error(rows&&rows.error?rows.error:'响应格式错误');
+    const digest=_historyDigest(rows,isAdmin);
+    if(silent&&digest===historyDigest)return;
+    historyDigest=digest;
     if(!rows.length){tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:var(--muted);padding:18px">暂无记录</td></tr>`;return;}
-    const sc2={completed:'badge-green',running:'badge-blue',pending:'badge-yellow',failed:'badge-red'};
+    const sc2={completed:'badge-green',running:'badge-blue',pending:'badge-yellow',failed:'badge-red',stopped:'badge-gray'};
+    const displayStatus=(s)=>s==='completed'?'finished':s;
     tbody.innerHTML=rows.map(b=>{
       const sc=b.status||'unknown';
       const submitterCell=isAdmin
@@ -759,9 +857,9 @@ async function loadHistory(){
       const dlBtn=canDownload
         ?`<a class="btn btn-outline btn-sm" href="/api/scan/batch/${b.id}/download" download title="下载存活 IP 列表">⬇ 存活IP</a>`
         :`<span style="font-size:11.5px;color:var(--muted)">—</span>`;
-      return `<tr>
+      return `<tr data-batch-id="${b.id}">
         <td style="font-family:monospace;font-size:11.5px" title="${b.id}">${b.id.substring(0,12)}…</td>
-        <td>${b.name||'—'}</td><td><span class="badge ${sc2[sc]||'badge-gray'}">${sc}</span></td>
+        <td>${b.name||'—'}</td><td><span class="badge ${sc2[sc]||'badge-gray'}">${displayStatus(sc)}</span></td>
         ${submitterCell}
         <td>${(b.total_targets||0).toLocaleString()}</td><td>${(b.scanned_targets||0).toLocaleString()}</td>
         <td style="color:#3fb950;font-weight:600">${(b.alive_targets||0).toLocaleString()}</td>
@@ -769,7 +867,17 @@ async function loadHistory(){
         <td style="font-size:11.5px;color:var(--muted)">${b.created_at||'—'}</td>
         <td>${dlBtn}</td></tr>`;
     }).join('');
-  }catch(e){tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:#f85149;padding:18px">加载失败: ${e}</td></tr>`;}
+  }catch(e){
+    if(!silent||!hasRows){
+      tbody.innerHTML=`<tr><td colspan="${cols}" style="text-align:center;color:#f85149;padding:18px">加载失败: ${e}</td></tr>`;
+    }else{
+      console.warn('历史批次静默刷新失败:',e);
+    }
+  }
+  finally{
+    historyLoading=false;
+    tbody.classList.remove('soft-refresh');
+  }
 }
 
 // ── Config ────────────────────────────────────────────────

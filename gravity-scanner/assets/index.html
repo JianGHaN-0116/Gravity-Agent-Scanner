@@ -528,24 +528,45 @@
                     }
                 };
 
+                const promptAdminCredentials = () => {
+                    const username = window.prompt('Admin username:');
+                    if (username === null) return null;
+                    const password = window.prompt('Admin password:');
+                    if (password === null) return null;
+                    const u = username.trim();
+                    const p = password.trim();
+                    if (!u || !p) {
+                        alert('Username and password are required.');
+                        return null;
+                    }
+                    return { username: u, password: p };
+                };
+
                 const emergencyStop = async () => {
                     if (!confirm("⚠️ WARNING: This will drop all pending tasks and stop all batches. Continue?")) return;
-                    if (!authUsername.value || !authPassword.value) {
-                        alert('Please enter admin credentials in the upload form first.');
-                        return;
-                    }
-                    const credentials = btoa(`${authUsername.value}:${authPassword.value}`);
+
+                    const creds = promptAdminCredentials();
+                    if (!creds) return;
+
+                    const credentials = btoa(`${creds.username}:${creds.password}`);
                     try {
                         const res = await fetch('/api/stop', {
                             method: 'POST',
                             headers: { 'Authorization': `Basic ${credentials}` }
                         });
-                        const data = await res.json();
+                        const data = await res.json().catch(() => ({}));
                         if (res.ok) {
-                            alert(`🛑 Queue Cleared! Dropped ${data.dropped_tasks} tasks.`);
+                            // 认证成功后缓存，便于后续下载结果复用
+                            authUsername.value = creds.username;
+                            authPassword.value = creds.password;
+                            alert(`🛑 Queue Cleared! Dropped ${data.dropped_tasks ?? 0} tasks.`);
                             fetchBatches();
+                        } else if (res.status === 403) {
+                            alert('Only admin is allowed to clear queue.');
+                        } else if (res.status === 401) {
+                            alert('Authentication failed.');
                         } else {
-                            alert(`Error: ${data.error}`);
+                            alert(`Error: ${data.error || 'stop failed'}`);
                         }
                     } catch (e) { alert('Error stopping tasks: ' + e); }
                 };

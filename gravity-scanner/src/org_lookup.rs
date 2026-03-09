@@ -4,15 +4,6 @@ use std::str::FromStr;
 
 const ORG_MAPPING_PATH: &str = "/home/mlnba4090/final/agent/org_ipv6_mapping.json";
 
-/// 最小回退粒度（/16），精确匹配失败时以此为单位进行模糊匹配
-const FALLBACK_PREFIX_LEN: u8 = 16;
-
-struct PrefixRecord {
-    network: u128,
-    prefix_len: u8,
-    org: String,
-}
-
 struct PrefixBucket {
     prefix_len: u8,
     mask: u128,
@@ -23,8 +14,6 @@ struct PrefixBucket {
 pub struct OrgLookup {
     /// 精确前缀索引（按 prefix_len 降序），lookup 时复杂度约为 O(前缀长度种类)
     prefix_buckets: Vec<PrefixBucket>,
-    /// /16 粒度模糊回退表：/16 网络号 → org（原始前缀最长的 org 胜出）
-    fallback_16: HashMap<u128, String>,
 }
 
 #[inline]
@@ -53,7 +42,6 @@ impl OrgLookup {
                 );
                 return Self {
                     prefix_buckets: Vec::new(),
-                    fallback_16: HashMap::new(),
                 };
             }
         };
@@ -67,12 +55,10 @@ impl OrgLookup {
                 );
                 return Self {
                     prefix_buckets: Vec::new(),
-                    fallback_16: HashMap::new(),
                 };
             }
         };
 
-        let mut records: Vec<PrefixRecord> = Vec::new();
         let mut exact_table_by_len: HashMap<u8, HashMap<u128, String>> = HashMap::new();
 
         for (org_name, entry) in &map {
@@ -104,11 +90,6 @@ impl OrgLookup {
                 };
                 let mask = mask_from_prefix_len(prefix_len);
                 let network = u128::from(addr) & mask;
-                records.push(PrefixRecord {
-                    network,
-                    prefix_len,
-                    org: org_name.clone(),
-                });
                 // 同一 (prefix_len, network) 若有冲突，保持首个组织，避免频繁覆盖抖动。
                 exact_table_by_len
                     .entry(prefix_len)
@@ -128,41 +109,20 @@ impl OrgLookup {
             .collect();
         prefix_buckets.sort_by(|a, b| b.prefix_len.cmp(&a.prefix_len));
 
-        // ── 构建 /16 模糊回退表 ──────────────────────────────────────
-        // 对每个 /16 块：若多个 org 的前缀落在同一 /16，原始前缀最长的 org 胜出
-        // （fallback_best_len 仅用于建表时的竞争判断，不存入最终结构）
-        let mask16 = !0u128 << (128 - FALLBACK_PREFIX_LEN);
-        let mut fallback_best: HashMap<u128, (u8, String)> = HashMap::new();
-        for rec in &records {
-            let net16 = rec.network & mask16;
-            let entry = fallback_best.entry(net16).or_insert((0, String::new()));
-            if rec.prefix_len > entry.0 {
-                *entry = (rec.prefix_len, rec.org.clone());
-            }
-        }
-        let fallback_16: HashMap<u128, String> = fallback_best
-            .into_iter()
-            .map(|(net16, (_, org))| (net16, org))
-            .collect();
         let exact_entries: usize = prefix_buckets.iter().map(|b| b.table.len()).sum();
 
         println!(
-            "✅ [OrgLookup] 已加载 {} 条精确前缀索引（{} 个长度桶） + {} 条 /{} 模糊回退记录，来源: {}",
+            "✅ [OrgLookup] 已加载 {} 条精确前缀索引（{} 个长度桶），来源: {}",
             exact_entries,
             prefix_buckets.len(),
-            fallback_16.len(),
-            FALLBACK_PREFIX_LEN,
             path
         );
 
-        Self {
-            prefix_buckets,
-            fallback_16,
-        }
+        Self { prefix_buckets }
     }
 
     /// 查询 IPv6 地址所属组织。
-    /// 优先最长前缀精确匹配；若完全无匹配，回退到 /16 模糊匹配；仍无则返回 "Unknown"。
+    /// 优先最长前缀精确匹配；若无匹配则返回 "Unknown"。
     pub fn lookup(&self, ip_str: &str) -> String {
         let addr = match Ipv6Addr::from_str(ip_str) {
             Ok(a) => a,
@@ -176,13 +136,6 @@ impl OrgLookup {
             if let Some(org) = bucket.table.get(&network) {
                 return org.clone();
             }
-        }
-
-        // 第二阶段：/16 模糊回退
-        let mask16 = !0u128 << (128 - FALLBACK_PREFIX_LEN);
-        let net16 = ip_num & mask16;
-        if let Some(org) = self.fallback_16.get(&net16) {
-            return org.clone();
         }
 
         "Unknown".to_string()

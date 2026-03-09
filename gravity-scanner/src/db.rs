@@ -5,8 +5,12 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{QueryBuilder, Row};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::fs;
 use uuid::Uuid;
+
+// SQLite SQLITE_MAX_VARIABLE_NUMBER = 32766; each row uses 6 binds → max 5461 rows/INSERT
+const DB_WRITE_CHUNK_SIZE: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct LeasedTaskBundle {
@@ -28,10 +32,12 @@ impl Database {
         let options = SqliteConnectOptions::from_str(master_db_url)
             .expect("Invalid DB URL")
             .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(20));
 
         let master_pool = SqlitePoolOptions::new()
-            .max_connections(20)
+            .max_connections(8)
             .connect_with(options)
             .await
             .expect("Failed to connect to Master DB");
@@ -112,7 +118,8 @@ impl Database {
             .map_err(|e| sqlx::Error::Configuration(e.into()))?
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(20));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(10)
@@ -217,7 +224,7 @@ impl Database {
         let mut tx = self.master_pool.begin().await?;
         let mut inserted = 0usize;
 
-        for chunk in targets.chunks(1000) {
+        for chunk in targets.chunks(DB_WRITE_CHUNK_SIZE) {
             let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT OR IGNORE INTO scan_tasks \
                  (id, batch_id, target_ip, priority, status, lease_until, updated_at) ",
@@ -245,84 +252,132 @@ impl Database {
         max_targets: usize,
         lease_seconds: i64,
     ) -> Result<Option<LeasedTaskBundle>, sqlx::Error> {
+        // SQLite 在高并发写入时可能出现短暂锁冲突；这里做小退避重试。
+        let mut backoff_ms: u64 = 25;
+        for attempt in 0..10 {
+            match self
+                .lease_tasks_once(agent_id, max_targets, lease_seconds)
+                .await
+            {
+                Err(e) if is_sqlite_locked(&e) && attempt < 9 => {
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(1500);
+                }
+                other => return other,
+            }
+        }
+        Ok(None)
+    }
+
+    async fn lease_tasks_once(
+        &self,
+        agent_id: &str,
+        max_targets: usize,
+        lease_seconds: i64,
+    ) -> Result<Option<LeasedTaskBundle>, sqlx::Error> {
         let max_targets = max_targets.max(1) as i64;
         let now_ts = chrono::Utc::now().timestamp();
         let lease_until = now_ts + lease_seconds.max(30);
+        let mut conn = self.master_pool.acquire().await?;
 
-        let mut tx = self.master_pool.begin().await?;
+        // 先拿写锁，避免“读后升级写锁”在高并发时更容易触发 SQLITE_BUSY。
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-        let batch_row = sqlx::query(
-            "SELECT batch_id FROM scan_tasks
-             WHERE status = 'pending' OR (status = 'leased' AND lease_until < ?)
-             ORDER BY priority DESC, created_at ASC
-             LIMIT 1",
-        )
-        .bind(now_ts)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let outcome = async {
+            let batch_row = sqlx::query(
+                "SELECT batch_id FROM scan_tasks
+                 WHERE (status = 'pending' OR (status = 'leased' AND lease_until < ?))
+                 ORDER BY priority DESC, created_at ASC
+                 LIMIT 1",
+            )
+            .bind(now_ts)
+            .fetch_optional(&mut *conn)
+            .await?;
 
-        let Some(row) = batch_row else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        let batch_id: String = row.get("batch_id");
-        let lease_id = Uuid::new_v4().to_string();
+            let Some(row) = batch_row else {
+                return Ok(None);
+            };
+            let batch_id: String = row.get("batch_id");
+            let lease_id = Uuid::new_v4().to_string();
 
-        sqlx::query(
-            "UPDATE scan_tasks
-             SET status='leased',
-                 lease_id=?,
-                 lease_owner=?,
-                 lease_until=?,
-                 attempts=attempts + 1,
-                 updated_at=CURRENT_TIMESTAMP
-             WHERE id IN (
-                SELECT id FROM scan_tasks
-                WHERE batch_id=?
-                  AND (status='pending' OR (status='leased' AND lease_until < ?))
-                ORDER BY created_at ASC
-                LIMIT ?
-             )",
-        )
-        .bind(&lease_id)
-        .bind(agent_id)
-        .bind(lease_until)
-        .bind(&batch_id)
-        .bind(now_ts)
-        .bind(max_targets)
-        .execute(&mut *tx)
-        .await?;
+            sqlx::query(
+                "UPDATE scan_tasks
+                 SET status='leased',
+                     lease_id=?,
+                     lease_owner=?,
+                     lease_until=?,
+                     attempts=attempts + 1,
+                     updated_at=CURRENT_TIMESTAMP
+                 WHERE id IN (
+                    SELECT id FROM scan_tasks
+                    WHERE batch_id=?
+                      AND (status='pending' OR (status='leased' AND lease_until < ?))
+                    ORDER BY created_at ASC
+                    LIMIT ?
+                 )",
+            )
+            .bind(&lease_id)
+            .bind(agent_id)
+            .bind(lease_until)
+            .bind(&batch_id)
+            .bind(now_ts)
+            .bind(max_targets)
+            .execute(&mut *conn)
+            .await?;
 
-        let leased_rows = sqlx::query(
-            "SELECT target_ip FROM scan_tasks WHERE lease_id = ? ORDER BY created_at ASC",
-        )
-        .bind(&lease_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
+            let leased_rows = sqlx::query(
+                "SELECT target_ip FROM scan_tasks WHERE lease_id = ? ORDER BY created_at ASC",
+            )
+            .bind(&lease_id)
+            .fetch_all(&mut *conn)
+            .await?;
 
-        if leased_rows.is_empty() {
-            return Ok(None);
+            if leased_rows.is_empty() {
+                return Ok(None);
+            }
+            let targets = leased_rows
+                .into_iter()
+                .map(|r| r.get::<String, _>("target_ip"))
+                .collect::<Vec<_>>();
+
+            Ok(Some(LeasedTaskBundle {
+                lease_id,
+                batch_id,
+                targets,
+            }))
         }
-        let targets = leased_rows
-            .into_iter()
-            .map(|r| r.get::<String, _>("target_ip"))
-            .collect::<Vec<_>>();
+        .await;
 
-        Ok(Some(LeasedTaskBundle {
-            lease_id,
-            batch_id,
-            targets,
-        }))
+        match outcome {
+            Ok(bundle) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(bundle)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn ack_lease(&self, lease_id: &str, agent_id: &str) -> Result<i64, sqlx::Error> {
-        let res = sqlx::query("DELETE FROM scan_tasks WHERE lease_id = ? AND lease_owner = ?")
-            .bind(lease_id)
-            .bind(agent_id)
-            .execute(&self.master_pool)
-            .await?;
-        Ok(res.rows_affected() as i64)
+        let mut backoff_ms: u64 = 25;
+        for attempt in 0..8 {
+            let res = sqlx::query("DELETE FROM scan_tasks WHERE lease_id = ? AND lease_owner = ?")
+                .bind(lease_id)
+                .bind(agent_id)
+                .execute(&self.master_pool)
+                .await;
+            match res {
+                Ok(done) => return Ok(done.rows_affected() as i64),
+                Err(e) if is_sqlite_locked(&e) && attempt < 7 => {
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(1200);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(0)
     }
 
     pub async fn drop_all_pending_tasks(&self) -> Result<i64, sqlx::Error> {
@@ -354,7 +409,7 @@ impl Database {
                 ));
             }
 
-            for chunk in enriched_results.chunks(1000) {
+            for chunk in enriched_results.chunks(DB_WRITE_CHUNK_SIZE) {
                 let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT OR IGNORE INTO service_observations \
                      (batch_id, agent_id, ip, port, latency_ms, org) ",
@@ -388,7 +443,7 @@ impl Database {
                 .map(|(ip, (port, latency_ms, org))| (ip, port, latency_ms, org))
                 .collect();
             let mut inserted_hosts = 0i64;
-            for chunk in host_rows.chunks(1000) {
+            for chunk in host_rows.chunks(DB_WRITE_CHUNK_SIZE) {
                 let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT OR IGNORE INTO scan_results \
                      (batch_id, agent_id, ip, port, latency_ms, org) ",
@@ -463,16 +518,26 @@ impl Database {
     }
 
     pub async fn check_completions(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE batches SET status = 'Completed' WHERE status = 'Running' AND total_targets > 0 AND scanned_targets >= total_targets")
+        sqlx::query("UPDATE batches SET status = 'Completed' WHERE lower(status) = 'running' AND total_targets > 0 AND scanned_targets >= total_targets")
             .execute(&self.master_pool)
             .await?;
         Ok(())
     }
 
     pub async fn stop_all_batches(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE batches SET status = 'Stopped' WHERE status = 'Running'")
+        sqlx::query("UPDATE batches SET status = 'Stopped' WHERE lower(status) = 'running'")
             .execute(&self.master_pool)
             .await?;
         Ok(())
+    }
+}
+
+fn is_sqlite_locked(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => {
+            let msg = db_err.message().to_ascii_lowercase();
+            msg.contains("database is locked") || msg.contains("database table is locked")
+        }
+        _ => false,
     }
 }

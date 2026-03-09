@@ -1,6 +1,6 @@
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Json, Response},
     routing::{get, post},
     Router,
@@ -19,6 +19,8 @@ use crate::{
     state::{AppState, UserRole},
     web_assets::Assets,
 };
+
+const UPLOAD_ENQUEUE_CHUNK_SIZE: usize = 500;
 
 /// 从 Authorization: Basic <base64> 头中提取用户名和密码
 fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
@@ -65,15 +67,23 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn index_page() -> Html<String> {
-    match Assets::get("index.html") {
-        Some(content) => Html(
-            std::str::from_utf8(content.data.as_ref())
-                .unwrap_or("Error parsing HTML")
-                .to_string(),
-        ),
-        None => Html("<h1>Error: index.html not found</h1>".to_string()),
-    }
+async fn index_page() -> Response {
+    let html = match Assets::get("index.html") {
+        Some(content) => std::str::from_utf8(content.data.as_ref())
+            .unwrap_or("Error parsing HTML")
+            .to_string(),
+        None => "<h1>Error: index.html not found</h1>".to_string(),
+    };
+
+    let mut resp = Html(html).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+    );
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    resp
 }
 
 async fn heartbeat(
@@ -148,7 +158,9 @@ async fn pull_task(
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!("❌ pull_task lease error: {}", e);
+                if !is_sqlite_locked_error(&e) {
+                    eprintln!("❌ pull_task lease error: {}", e);
+                }
             }
         }
 
@@ -160,6 +172,16 @@ async fn pull_task(
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+fn is_sqlite_locked_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => {
+            let msg = db_err.message().to_ascii_lowercase();
+            msg.contains("database is locked") || msg.contains("database table is locked")
+        }
+        _ => false,
     }
 }
 
@@ -325,7 +347,7 @@ async fn upload_batch(
                     if !ip_str.is_empty() {
                         chunk.push(ip_str);
                         total_count += 1;
-                        if chunk.len() >= 10_000 {
+                        if chunk.len() >= UPLOAD_ENQUEUE_CHUNK_SIZE {
                             match enqueue_chunk(&state, &batch_id, priority, &chunk).await {
                                 Ok(inserted) => {
                                     queued_targets += inserted as i64;

@@ -85,6 +85,14 @@ async fn main() {
             let _ = tokio::fs::create_dir_all("/home/mlnba4090/final/data").await;
 
             let database = db::Database::new(&db_url).await;
+            match database.get_batches().await {
+                Ok(batches) => {
+                    println!("🗄️  [DB] {}  (loaded batches: {})", db_url, batches.len());
+                }
+                Err(e) => {
+                    eprintln!("⚠️  [DB] {}  (failed to read batches: {})", db_url, e);
+                }
+            }
             let org_lookup = org_lookup::OrgLookup::load();
 
             // 解析普通用户列表

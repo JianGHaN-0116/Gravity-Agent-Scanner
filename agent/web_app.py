@@ -30,11 +30,14 @@ BUILTIN_ADMINS = [
 # 文件大小限制
 MAX_SIZE_ADMIN = 10 * 1024 ** 3   # 10 GB
 MAX_SIZE_USER  = 500 * 1024 ** 2  # 500 MB
+LLM_HTTP_TIMEOUT_SEC = float(os.getenv("LLM_HTTP_TIMEOUT_SEC", "7200"))
+FILE_READY_TIMEOUT_SEC = float(os.getenv("FILE_READY_TIMEOUT_SEC", "43200"))
+FILE_READY_POLL_SEC = float(os.getenv("FILE_READY_POLL_SEC", "1.0"))
 
 DEFAULT_CONFIG = {
-    "llm_api_key":  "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",
-    "llm_base_url": "https://integrate.api.nvidia.com/v1",
-    "llm_model":    "z-ai/glm4.7",
+    "llm_api_key":  "sk-cp-Kjf5d55fJBy7Vg9eMOysMUoKX8dhPQyKSwGwQNkSMJ6BuSdGzy7xwJVLhnCiRpiHSW1wCE2Pp12YRLVsHSjBgFrBvtmHjIyzUN6eg69XhgA-KNJWFY8855g",
+    "llm_base_url": "https://api.minimaxi.com/v1",
+    "llm_model":    "MiniMax-M2.5",
     "scanner_api":  "http://127.0.0.1:3000",
     "scanner_user": SCANNER_USER_DEFAULT,
     "scanner_password": SCANNER_PASSWORD_DEFAULT,
@@ -216,8 +219,14 @@ def _build_agent(uid: str):
     import agent as am
     cfg   = _get_cfg(uid)
     proxy = cfg["proxy_url"] if cfg.get("enable_proxy") else None
-    hc    = httpx.Client(proxy=proxy)      if proxy else httpx.Client(trust_env=False)
-    ahc   = httpx.AsyncClient(proxy=proxy) if proxy else httpx.AsyncClient(trust_env=False)
+    llm_timeout = httpx.Timeout(
+        connect=30.0,
+        read=LLM_HTTP_TIMEOUT_SEC,
+        write=LLM_HTTP_TIMEOUT_SEC,
+        pool=LLM_HTTP_TIMEOUT_SEC,
+    )
+    hc    = httpx.Client(proxy=proxy, timeout=llm_timeout) if proxy else httpx.Client(trust_env=False, timeout=llm_timeout)
+    ahc   = httpx.AsyncClient(proxy=proxy, timeout=llm_timeout) if proxy else httpx.AsyncClient(trust_env=False, timeout=llm_timeout)
     am.SCANNER_API=cfg["scanner_api"]
     am.SCANNER_USER=cfg.get("scanner_user", SCANNER_USER_DEFAULT)
     am.SCANNER_PASSWORD=cfg.get("scanner_password", SCANNER_PASSWORD_DEFAULT)
@@ -226,6 +235,9 @@ def _build_agent(uid: str):
     llm = ChatOpenAI(model=cfg["llm_model"],temperature=0,api_key=cfg["llm_api_key"],
         base_url=cfg["llm_base_url"],http_client=hc,http_async_client=ahc)
     tools=[am.list_organizations,am.query_org_stats,am.query_org_alive_ips,
+           am.mine_org_patterns_6graph, am.mine_org_patterns_6forest, am.mine_org_patterns_entropy_ip,
+           am.predict_org_candidates_6graph, am.predict_org_candidates_6forest, am.predict_org_candidates_entropy_ip,
+           am.predict_candidates_from_file,
            am.submit_scan,am.submit_scan_prefix,am.get_batch_status,am.get_alive_ips]
     return create_react_agent(model=llm,tools=tools,prompt=am.SYSTEM_PROMPT)
 
@@ -387,25 +399,128 @@ def _get_batch_info(bid: str, cfg: dict|None=None) -> dict|None:
         except: pass
     return None
 
-def _reg_file(uid: str, path: str):
-    p=Path(path)
-    if not p.exists(): return
-    # 将结果文件复制到 download/<uid>/ 目录
+_FILE_PATH_RE = re.compile(r"(/[\w/.\-]+\.(?:txt|csv|json|list))")
+_UUID_RE = re.compile(
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.IGNORECASE,
+)
+
+
+def _extract_file_paths(reply: str) -> list[str]:
+    if not reply:
+        return []
+    paths = _FILE_PATH_RE.findall(reply)
+    # 去重且保持顺序
+    return list(dict.fromkeys(paths))
+
+
+def _wait_until_files_ready(paths: list[str], timeout_sec: float) -> list[str]:
+    if not paths:
+        return []
+    pending = list(dict.fromkeys(paths))
+    deadline = time.time() + max(1.0, timeout_sec)
+    while pending and time.time() < deadline:
+        pending = [p for p in pending if not Path(p).is_file()]
+        if pending:
+            time.sleep(max(0.2, FILE_READY_POLL_SEC))
+    return [p for p in paths if Path(p).is_file()]
+
+
+def _safe_token(s: str, default: str) -> str:
+    token = re.sub(r"[^0-9A-Za-z._-]+", "_", (s or "").strip()).strip("._-")
+    return token or default
+
+
+def _infer_algorithm_from_path(p: Path) -> str:
+    name = p.name.lower()
+    if "entropy" in name:
+        return "entropy_ip"
+    if "6forest" in name:
+        return "6forest"
+    if "6graph" in name:
+        return "6graph"
+    return "predict"
+
+
+def _infer_batch_id_from_path(p: Path) -> str:
+    src = p.name.lower()
+    m = _UUID_RE.search(src)
+    if m:
+        return m.group(1)
+    m = re.search(r"batch[_-]?([0-9a-z-]{8,64})", src, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    m = re.search(r"alive[_-]?([0-9a-z-]{8,64})", src, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return "nobatch"
+
+
+def _is_prediction_result_file(p: Path) -> bool:
+    name = p.name.lower()
+    return (
+        name.startswith("candidates_")
+        or "candidate" in name
+        or "predict" in name
+    )
+
+
+def _next_available_path(base: Path) -> Path:
+    if not base.exists():
+        return base
+    stem = base.stem
+    suffix = base.suffix
+    idx = 1
+    while True:
+        cand = base.with_name(f"{stem}_{idx}{suffix}")
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _reg_file(uid: str, path: str) -> str | None:
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return None
+
     uid_dl_dir = DOWNLOAD_DIR / uid
     uid_dl_dir.mkdir(parents=True, exist_ok=True)
-    dest = uid_dl_dir / p.name
-    if not dest.exists():
-        try: shutil.copy2(str(p), str(dest))
-        except Exception: dest = p  # 复制失败则保持原路径
-    target = dest if dest.exists() else p
+
+    # 预测文件统一命名：batchID+用户名+预测算法+时间
+    if _is_prediction_result_file(p):
+        with _db() as conn:
+            row = conn.execute("SELECT name FROM users WHERE user_id=?", (uid,)).fetchone()
+        user_name = row["name"] if row and row["name"] else uid
+        batch_id = _safe_token(_infer_batch_id_from_path(p), "nobatch")
+        algo = _safe_token(_infer_algorithm_from_path(p), "predict")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ext = p.suffix or ".txt"
+        file_name = f"{batch_id}_{_safe_token(user_name, uid)}_{algo}_{ts}{ext}"
+    else:
+        file_name = p.name
+
+    dest = _next_available_path(uid_dl_dir / file_name)
+    try:
+        shutil.copy2(str(p), str(dest))
+        target = dest
+    except Exception:
+        target = p
+
     with _db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO user_files(user_id,file_path,file_name,file_size) VALUES(?,?,?,?)",
-            (uid,str(target),target.name,target.stat().st_size))
+            (uid, str(target), target.name, target.stat().st_size),
+        )
+    return str(target)
 
-def _parse_files(uid: str, reply: str):
-    for m in re.findall(r"(/[\w/.\-]+\.(?:txt|csv|json|list))",reply):
-        _reg_file(uid,m)
+
+def _parse_files(uid: str, reply: str) -> list[str]:
+    registered: list[str] = []
+    for m in _extract_file_paths(reply):
+        r = _reg_file(uid, m)
+        if r:
+            registered.append(r)
+    return registered
 
 # ── Chat history persistence ──────────────────────────────────
 
@@ -445,6 +560,15 @@ def _rebuild_conv_from_db(uid: str) -> list:
         elif r["role"] == "ai":
             msgs.append(AIMessage(content=r["content"]))
     return msgs
+
+
+def _path_under_root(path: Path, root: Path) -> bool:
+    try:
+        p = path.resolve()
+        r = root.resolve()
+    except Exception:
+        return False
+    return p == r or str(p).startswith(str(r) + os.sep)
 
 # ── Flask App ─────────────────────────────────────────────────
 
@@ -610,20 +734,97 @@ def api_config_set():
     threading.Thread(target=_rebuild_agent,args=(uid,),daemon=True).start()
     return jsonify({"status":"ok","message":"配置已保存，Agent 正在重新初始化…"})
 
+
+@app.route("/api/chat/upload", methods=["POST"])
+@login_required
+def api_chat_upload():
+    """上传聊天附件（种子文件），返回可供工具调用的本地绝对路径。"""
+    if "file" not in request.files:
+        return jsonify({"error": "未收到文件"}), 400
+    f = request.files["file"]
+    if not f or not f.filename:
+        return jsonify({"error": "文件名为空"}), 400
+
+    uid = g.user["user_id"]
+    role = g.user["role"]
+    max_size = MAX_SIZE_ADMIN if role == "admin" else MAX_SIZE_USER
+    allow_ext = {".txt", ".csv", ".list", ".json", ".log"}
+
+    src_name = Path(f.filename).name
+    suffix = Path(src_name).suffix.lower() or ".txt"
+    if suffix not in allow_ext:
+        return jsonify({"error": f"不支持的文件类型: {suffix}"}), 400
+
+    safe_stem = re.sub(r"[^0-9A-Za-z._-]+", "_", Path(src_name).stem).strip("._-") or "chat_seed"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    uid_up_dir = UPLOAD_DIR / uid / "chat"
+    uid_up_dir.mkdir(parents=True, exist_ok=True)
+    save_path = uid_up_dir / f"{safe_stem}_{ts}{suffix}"
+
+    try:
+        f.save(str(save_path))
+    except Exception as exc:
+        return jsonify({"error": f"保存上传文件失败: {exc}"}), 500
+
+    fsize = save_path.stat().st_size if save_path.exists() else 0
+    if fsize > max_size:
+        try:
+            save_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        limit_str = "10 GB" if role == "admin" else "500 MB"
+        return jsonify({"error": f"文件大小 ({fsize/1024/1024:.1f} MB) 超出限制，您的上限为 {limit_str}"}), 413
+
+    _reg_file(uid, str(save_path))
+
+    return jsonify(
+        {
+            "status": "ok",
+            "file_path": str(save_path.resolve()),
+            "file_name": save_path.name,
+            "size": fsize,
+        }
+    )
+
 # Chat
 @app.route("/api/chat",methods=["POST"])
 @login_required
 def api_chat():
     from langchain_core.messages import HumanMessage
-    body=request.get_json(force=True); msg=body.get("message","").strip()
-    if not msg: return jsonify({"error":"消息不能为空"}),400
-    uid=g.user["user_id"]; agent=_get_agent(uid)
+    body = request.get_json(force=True) or {}
+    msg = (body.get("message") or "").strip()
+    attached_file_path = (body.get("attached_file_path") or "").strip()
+
+    uid = g.user["user_id"]
+    if not msg and not attached_file_path:
+        return jsonify({"error": "消息不能为空"}), 400
+
+    if attached_file_path:
+        p = Path(attached_file_path)
+        if not p.is_absolute():
+            p = (BASE_DIR / attached_file_path).resolve()
+        user_root = (UPLOAD_DIR / uid).resolve()
+        if not _path_under_root(p, user_root):
+            return jsonify({"error": "附件路径非法或无权限"}), 403
+        if not p.is_file():
+            return jsonify({"error": f"附件不存在: {p}"}), 400
+
+    chat_msg = msg
+    if attached_file_path:
+        if not chat_msg:
+            chat_msg = "请使用我上传的文件做地址预测，生成候选地址并返回下载路径。"
+        chat_msg += (
+            f"\n\n[用户本轮上传文件]\n"
+            f"file_path: {attached_file_path}\n"
+            "若用户要做地址预测，请优先调用 predict_candidates_from_file 并使用此 file_path。"
+        )
+    agent = _get_agent(uid)
     with _conv_lock:
         # 若内存中没有该用户的对话，从 DB 恢复
         if uid not in _conv_hist:
             _conv_hist[uid] = _rebuild_conv_from_db(uid)
         hist=_conv_hist[uid]
-        hist.append(HumanMessage(content=msg)); snap=list(hist)
+        hist.append(HumanMessage(content=chat_msg)); snap=list(hist)
     try:
         resp=agent.invoke({"messages":snap}); reply=""; tools=[]
         for m in resp["messages"]:
@@ -631,11 +832,51 @@ def api_chat():
             if hasattr(m,"tool_calls") and m.tool_calls:
                 for tc in m.tool_calls: tools.append(tc.get("name",""))
         tools=list(dict.fromkeys(tools))
+
+        prediction_tools = {
+            "predict_org_candidates_6graph",
+            "predict_org_candidates_6forest",
+            "predict_org_candidates_entropy_ip",
+            "predict_candidates_from_file",
+        }
+        predicted = any(t in prediction_tools for t in tools)
+
+        discovered_paths = _extract_file_paths(reply)
+        if predicted and discovered_paths:
+            ready_paths = _wait_until_files_ready(discovered_paths, FILE_READY_TIMEOUT_SEC)
+        else:
+            ready_paths = [p for p in discovered_paths if Path(p).is_file()]
+
+        registered_paths: list[str] = []
+        for p in ready_paths:
+            rp = _reg_file(uid, p)
+            if rp:
+                registered_paths.append(rp)
+        registered_paths = list(dict.fromkeys(registered_paths))
+
+        if predicted and registered_paths:
+            links_block = "\n".join(f"- {p}" for p in registered_paths)
+            reply = (
+                f"{reply}\n\n"
+                f"候选地址文件已生成，可下载：\n"
+                f"{links_block}"
+            )
+        elif predicted and discovered_paths and not registered_paths:
+            reply = (
+                f"{reply}\n\n"
+                f"候选文件尚未就绪（已等待 {int(FILE_READY_TIMEOUT_SEC)} 秒），"
+                "请稍后在“结果文件”中刷新查看。"
+            )
+
         with _conv_lock: _conv_hist[uid]=list(resp["messages"])
         # 持久化本轮问答
-        _db_save_msg(uid, "human", msg)
+        user_record = msg or "（用户仅上传了文件）"
+        if attached_file_path:
+            user_record += f"\n[附件] {attached_file_path}"
+        _db_save_msg(uid, "human", user_record)
         _db_save_msg(uid, "ai", reply, tools)
-        _parse_files(uid,reply)
+        if not registered_paths:
+            _parse_files(uid, reply)
         return jsonify({"reply":reply,"tool_calls":tools})
     except Exception as e: return jsonify({"error":str(e)}),500
 

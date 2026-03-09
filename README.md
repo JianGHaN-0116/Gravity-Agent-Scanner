@@ -10,6 +10,8 @@
 ## 1. 核心能力
 
 - 组织情报查询：按组织名查询 ASN、前缀、理论地址空间与历史存活地址
+- 地址模式挖掘：按组织调用 6Graph/6Forest/Entropy-IP 挖掘地址规律
+- 地址预测：按组织调用 6Graph/6Forest/Entropy-IP 生成候选 IPv6 地址
 - 扫描提交：支持 IPv6 地址、CIDR 网段、混合输入与文件上传
 - 批次追踪：查看批次状态、进度、命中率与存活数
 - 存活结果导出：按批次下载存活 IP 列表
@@ -28,7 +30,9 @@ final/
 └── agent/
     ├── agent.py                   # 命令行 Agent（LangGraph ReAct）
     ├── web_app.py                 # Flask Web 应用（多用户版）
-    ├── predictor.py               # 预测算法接口与注册表（Stub）
+    ├── sixgraph.py                # 6Graph 模式挖掘适配层
+    ├── sixforest.py               # 6Forest 模式挖掘适配层
+    ├── entropy_ip.py              # Entropy/IP 模式挖掘适配层
     ├── org_ipv6_mapping.json      # 组织 -> ASN/IPv6 前缀映射
     ├── templates/
     │   └── index.html             # Web 前端页面
@@ -47,7 +51,7 @@ final/
 ### 3.2 Python 依赖
 
 ```bash
-pip install flask httpx langchain-core langchain-openai langgraph
+pip install flask httpx langchain-core langchain-openai langgraph numpy networkx scikit-learn
 ```
 
 ## 4. 快速启动
@@ -106,22 +110,7 @@ Web 端支持按用户保存模型与扫描配置，主要字段包括：
 
 ## 7. 扩展指南
 
-### 7.1 扩展预测算法
-
-编辑 `predictor.py`，实现 `PredictorProtocol` 并注册到 `_REGISTRY`：
-
-```python
-class MyPredictor:
-    NAME = "my_algo"
-
-    def predict(self, seed_addresses, org_prefixes, budget) -> list[str]:
-        # 在此实现候选地址生成逻辑
-        return []
-
-_REGISTRY["my_algo"] = MyPredictor
-```
-
-### 7.2 扩展组织映射
+### 7.1 扩展组织映射
 
 编辑 `org_ipv6_mapping.json`，新增组织条目：
 

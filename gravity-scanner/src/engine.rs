@@ -525,7 +525,7 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
             .query(&[
                 ("agent_id", ctx.agent_id.as_str()),
                 ("wait_ms", "20000"),
-                ("max_targets", "2000"),
+                ("max_targets", "10000"),
             ]);
         let resp = match req.send().await {
             Ok(r) => r.json::<TaskResponse>().await.unwrap_or(TaskResponse {

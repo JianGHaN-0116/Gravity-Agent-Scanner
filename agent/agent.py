@@ -6,6 +6,13 @@ agent.py — IPv6 Intelligence Agent (LangChain / LangGraph 架构)
 工具集:
   list_organizations      列出所有已知组织
   query_org_stats         查询指定组织的地址空间与扫描存活数
+  mine_org_patterns_6graph  基于 6Graph 对组织存活地址做模式挖掘
+  mine_org_patterns_6forest 基于 6Forest 对组织存活地址做模式挖掘
+  mine_org_patterns_entropy_ip 基于 Entropy/IP 对组织存活地址做模式挖掘
+  predict_org_candidates_6graph 基于 6Graph 生成候选地址
+  predict_org_candidates_6forest 基于 6Forest 生成候选地址
+  predict_org_candidates_entropy_ip 基于 Entropy/IP 生成候选地址
+  predict_candidates_from_file 从本地种子文件生成候选地址
   submit_scan             将 IPv6 列表提交给 gravity-scanner 扫描
   get_batch_status        查询某批次的扫描进度
   get_alive_ips           获取某批次的存活 IP 列表
@@ -16,6 +23,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import random
 import sqlite3
 import subprocess
 import sys
@@ -24,10 +32,13 @@ import httpx
 from pathlib import Path
 from typing import Annotated
 
+from entropy_ip import EntropyIPError, EntropyIPMiner
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
+from sixforest import SixForestError, SixForestMiner
+from sixgraph import SixGraphError, SixGraphMiner
 
 # ─────────────────────────────────────────────────────────────
 # 全局配置
@@ -41,6 +52,7 @@ SCANNER_API      = "http://127.0.0.1:3000"
 SCANNER_USER     = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
 SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
 SCANNER_TIMEOUT  = 10.0
+LLM_HTTP_TIMEOUT_SEC = float(os.getenv("LLM_HTTP_TIMEOUT_SEC", "7200"))
 
 # LLM 配置
 LLM_API_KEY  = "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"
@@ -203,6 +215,25 @@ def _get_alive_ips_by_org(org_name: str) -> list[str]:
     return result
 
 
+def _get_alive_ips_for_org(org_name: str, prefixes: list[str]) -> list[str]:
+    """
+    先按 org 标签读取，再按组织前缀做一次硬过滤。
+    这样可以屏蔽历史库中误标 org 的脏数据。
+    """
+    tagged = _get_alive_ips_by_org(org_name)
+    if tagged:
+        filtered = _filter_ips_by_prefixes(tagged, prefixes)
+        if filtered:
+            return list(dict.fromkeys(filtered))
+
+    batches = _get_all_batches()
+    result: list[str] = []
+    for b in batches:
+        ips = _get_alive_ips_in_batch(b["id"])
+        result.extend(_filter_ips_by_prefixes(ips, prefixes))
+    return list(dict.fromkeys(result))
+
+
 def _filter_ips_by_prefixes(ips: list[str], prefixes: list[str]) -> list[str]:
     networks = []
     for p in prefixes:
@@ -355,6 +386,215 @@ def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[lis
     return targets, desc
 
 
+def _match_org_name(org_name: str, orgs: dict) -> tuple[str | None, str | None]:
+    """返回 (matched_name, error_message)。"""
+    if org_name in orgs:
+        return org_name, None
+
+    candidates = [k for k in orgs if org_name.lower() in k.lower()]
+    if len(candidates) == 0:
+        return None, f"未找到组织 '{org_name}'。请先调用 list_organizations 获取可用列表。"
+    if len(candidates) > 1:
+        return None, f"找到多个匹配: {candidates}，请指定更精确的名称。"
+    return candidates[0], None
+
+
+def _canonical_ipv6(ip_str: str) -> str | None:
+    try:
+        return str(ipaddress.IPv6Address(ip_str))
+    except ValueError:
+        return None
+
+
+def _normalize_ipv6_set(addrs: list[str]) -> set[str]:
+    out: set[str] = set()
+    for raw in addrs:
+        ip = _canonical_ipv6(raw)
+        if ip:
+            out.add(ip)
+    return out
+
+
+def _parse_ipv6_networks(prefixes: list[str]) -> list[ipaddress.IPv6Network]:
+    nets: list[ipaddress.IPv6Network] = []
+    for pfx in prefixes:
+        try:
+            net = ipaddress.ip_network(pfx, strict=False)
+        except ValueError:
+            continue
+        if isinstance(net, ipaddress.IPv6Network):
+            nets.append(net)
+    return nets
+
+
+def _ip_in_networks(ip_str: str, networks: list[ipaddress.IPv6Network]) -> bool:
+    if not networks:
+        return True
+    try:
+        addr = ipaddress.IPv6Address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
+def _sample_ipv6_from_wildcard_pattern(pattern_hex32: str, rng: random.Random) -> str | None:
+    if len(pattern_hex32) != 32:
+        return None
+    chars: list[str] = []
+    for ch in pattern_hex32.lower():
+        if ch == "*":
+            chars.append(format(rng.randrange(16), "x"))
+        elif ch in "0123456789abcdef":
+            chars.append(ch)
+        else:
+            return None
+    try:
+        return str(ipaddress.IPv6Address(int("".join(chars), 16)))
+    except ValueError:
+        return None
+
+
+def _generate_candidates_from_wildcard_patterns(
+    patterns: list[dict],
+    prefixes: list[str],
+    budget: int,
+    exclude_ips: list[str],
+) -> list[str]:
+    if budget <= 0:
+        return []
+    networks = _parse_ipv6_networks(prefixes)
+    seen = _normalize_ipv6_set(exclude_ips)
+    output: list[str] = []
+    rng = random.Random(20260309)
+
+    pattern_pool: list[str] = []
+    for row in patterns:
+        phex = str(row.get("pattern_hex32", "")).strip().lower()
+        if len(phex) != 32:
+            continue
+        if any(ch not in "0123456789abcdef*" for ch in phex):
+            continue
+        weight = max(1, int(row.get("seed_count", 1)))
+        copies = min(32, weight)
+        pattern_pool.extend([phex] * copies)
+
+    if not pattern_pool:
+        return []
+
+    rng.shuffle(pattern_pool)
+    max_attempts = max(10000, budget * 300)
+    attempts = 0
+    while len(output) < budget and attempts < max_attempts:
+        phex = pattern_pool[attempts % len(pattern_pool)]
+        ip = _sample_ipv6_from_wildcard_pattern(phex, rng)
+        attempts += 1
+        if not ip:
+            continue
+        if ip in seen:
+            continue
+        if not _ip_in_networks(ip, networks):
+            continue
+        seen.add(ip)
+        output.append(ip)
+    return output
+
+
+def _generate_candidates_from_entropy_rules(
+    rules: list[dict],
+    prefixes: list[str],
+    budget: int,
+    exclude_ips: list[str],
+    max_rules_per_segment: int = 8,
+) -> list[str]:
+    if budget <= 0:
+        return []
+    if max_rules_per_segment <= 0:
+        max_rules_per_segment = 1
+
+    segment_rules: dict[tuple[str, int, int], list[dict]] = {}
+    for row in rules:
+        try:
+            seg = str(row["segment"])
+            bit_start = int(row["bit_start"])
+            bit_stop = int(row["bit_stop"])
+        except Exception:
+            continue
+        if bit_start < 0 or bit_stop <= bit_start or bit_stop > 128:
+            continue
+        key = (seg, bit_start, bit_stop)
+        segment_rules.setdefault(key, []).append(row)
+
+    if not segment_rules:
+        return []
+
+    segments: list[dict] = []
+    for (seg, bit_start, bit_stop), rows in segment_rules.items():
+        nib_start = bit_start // 4
+        nib_stop = bit_stop // 4
+        width = nib_stop - nib_start
+        if width <= 0:
+            continue
+        sorted_rows = sorted(
+            rows,
+            key=lambda r: -float(r.get("coverage_pct", 0.0)),
+        )[:max_rules_per_segment]
+        if not sorted_rows:
+            continue
+        weights = [max(0.01, float(r.get("coverage_pct", 0.0))) for r in sorted_rows]
+        segments.append(
+            {
+                "segment": seg,
+                "nib_start": nib_start,
+                "nib_stop": nib_stop,
+                "width": width,
+                "rows": sorted_rows,
+                "weights": weights,
+            }
+        )
+    segments.sort(key=lambda s: (s["nib_start"], s["nib_stop"], s["segment"]))
+    if not segments:
+        return []
+
+    networks = _parse_ipv6_networks(prefixes)
+    seen = _normalize_ipv6_set(exclude_ips)
+    output: list[str] = []
+    rng = random.Random(20260309)
+    max_attempts = max(10000, budget * 400)
+    attempts = 0
+
+    while len(output) < budget and attempts < max_attempts:
+        attempts += 1
+        hex_chars = ["0"] * 32
+        for seg in segments:
+            row = rng.choices(seg["rows"], weights=seg["weights"], k=1)[0]
+            width = seg["width"]
+            kind = str(row.get("kind", "const"))
+            try:
+                if kind == "range":
+                    lo = int(str(row.get("value_start", "0")), 16)
+                    hi = int(str(row.get("value_stop", "0")), 16)
+                    if hi < lo:
+                        lo, hi = hi, lo
+                    value_int = rng.randint(lo, hi)
+                else:
+                    value_int = int(str(row.get("value_start", "0")), 16)
+            except ValueError:
+                value_int = 0
+            value_hex = f"{value_int:0{width}x}"[-width:]
+            hex_chars[seg["nib_start"] : seg["nib_stop"]] = list(value_hex)
+        try:
+            ip = str(ipaddress.IPv6Address(int("".join(hex_chars), 16)))
+        except ValueError:
+            continue
+        if ip in seen:
+            continue
+        if not _ip_in_networks(ip, networks):
+            continue
+        seen.add(ip)
+        output.append(ip)
+    return output
+
+
 # ─────────────────────────────────────────────────────────────
 # LangChain Tools
 # ─────────────────────────────────────────────────────────────
@@ -383,31 +623,17 @@ def query_org_stats(
     """
     orgs = _load_org_mapping()
 
-    if org_name in orgs:
-        matched = org_name
-    else:
-        candidates = [k for k in orgs if org_name.lower() in k.lower()]
-        if len(candidates) == 0:
-            return f"未找到组织 '{org_name}'。请先调用 list_organizations 获取可用列表。"
-        if len(candidates) > 1:
-            return f"找到多个匹配: {candidates}，请指定更精确的名称。"
-        matched = candidates[0]
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
 
     data          = orgs[matched]
     prefixes_info = data.get("prefixes", [])
     prefix_strs   = [p["prefix"] for p in prefixes_info]
     total_space   = _calc_space(prefixes_info)
 
-    # 优先：直接从 scanner DB 的 org 列查询（新版 scanner 写入了 org 字段）
-    all_alive = _get_alive_ips_by_org(matched)
-
-    # 回退：如果 org 列查询为空，再尝试子网过滤（兼容旧 DB）
-    if not all_alive:
-        batches = _get_all_batches()
-        for b in batches:
-            ips = _get_alive_ips_in_batch(b["id"])
-            all_alive.extend(_filter_ips_by_prefixes(ips, prefix_strs))
-        all_alive = list(dict.fromkeys(all_alive))
+    all_alive = _get_alive_ips_for_org(matched, prefix_strs)
 
     result_lines = [
         f"组织: {matched}",
@@ -441,26 +667,13 @@ def query_org_alive_ips(
     """
     orgs = _load_org_mapping()
 
-    if org_name in orgs:
-        matched = org_name
-    else:
-        candidates = [k for k in orgs if org_name.lower() in k.lower()]
-        if len(candidates) == 0:
-            return f"未找到组织 '{org_name}'。请先调用 list_organizations 获取可用列表。"
-        if len(candidates) > 1:
-            return f"找到多个匹配: {candidates}，请指定更精确的名称。"
-        matched = candidates[0]
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
 
-    all_alive = _get_alive_ips_by_org(matched)
-
-    # 回退：旧 DB 无 org 列时用子网过滤
-    if not all_alive:
-        prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
-        batches = _get_all_batches()
-        for b in batches:
-            ips = _get_alive_ips_in_batch(b["id"])
-            all_alive.extend(_filter_ips_by_prefixes(ips, prefix_strs))
-        all_alive = list(dict.fromkeys(all_alive))
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    all_alive = _get_alive_ips_for_org(matched, prefix_strs)
 
     if not all_alive:
         return f"组织 {matched} 暂无存活地址扫描记录。"
@@ -486,6 +699,684 @@ def query_org_alive_ips(
         out_path.write_text("\n".join(all_alive))
         lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
+    return "\n".join(lines)
+
+
+@tool
+def mine_org_patterns_6graph(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    seed_limit: Annotated[int, "最多用于 6Graph 挖掘的种子地址数，默认 50000"] = 50000,
+    iterations: Annotated[int, "6Graph 离群迭代次数，默认 3"] = 3,
+    threshold: Annotated[int, "6Graph 距离阈值，默认 12"] = 12,
+    max_patterns: Annotated[int, "最多返回多少个模式，默认 50"] = 50,
+    save_file: Annotated[bool, "是否将完整模式结果保存到文件"] = True,
+) -> str:
+    """
+    使用 6Graph 对组织历史存活地址进行模式挖掘，输出高密度地址模式（* 表示自由半字节）。
+    """
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if iterations < 0:
+        return "iterations 必须 >= 0。"
+    if threshold < 0:
+        return "threshold 必须 >= 0。"
+    if max_patterns <= 0:
+        return "max_patterns 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 6Graph 挖掘。"
+
+    total_seed = len(seeds)
+    seeds = list(dict.fromkeys(seeds))
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        patterns = SixGraphMiner().mine_patterns(
+            seeds,
+            iterations=iterations,
+            threshold=threshold,
+            max_patterns=max_patterns,
+        )
+    except SixGraphError as exc:
+        return f"6Graph 挖掘失败: {exc}"
+    except Exception as exc:
+        return f"6Graph 挖掘失败: {exc}"
+
+    if not patterns:
+        return (
+            f"6Graph 未挖掘出可用模式。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与挖掘种子: {len(seeds):,}\n"
+            "建议：提高 seed_limit，或降低 threshold。"
+        )
+
+    total = len(patterns)
+    preview_cap = min(20, total)
+    preview = patterns[:preview_cap]
+    lines = [
+        f"组织: {matched}",
+        "策略: 6Graph",
+        f"种子总数: {total_seed:,}",
+        f"参与挖掘种子: {len(seeds):,}",
+        f"输出模式数: {total:,}",
+        "",
+        f"模式预览（前 {preview_cap} 条）:",
+    ]
+    for idx, row in enumerate(preview, start=1):
+        lines.append(
+            f"  {idx}. {row['pattern_colon']}  "
+            f"seed_count={row['seed_count']} free_nibbles={row['free_nibbles']}"
+        )
+
+    if total > preview_cap:
+        lines.append(f"  … 共 {total:,} 条，此处仅展示前 {preview_cap} 条")
+
+    if total > 100:
+        save_file = True
+    if save_file:
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
+        ).strip("_") or "org"
+        out_path = BASE_DIR / f"6graph_patterns_{safe_name}.txt"
+        text_lines: list[str] = []
+        for idx, row in enumerate(patterns, start=1):
+            text_lines.append(
+                f"{idx}\t{row['pattern_colon']}\tseed_count={row['seed_count']}\tfree_nibbles={row['free_nibbles']}"
+            )
+        out_path.write_text("\n".join(text_lines), encoding="utf-8")
+        lines.append(f"\n✅ 完整模式结果已保存到: {out_path}")
+
+    return "\n".join(lines)
+
+
+@tool
+def mine_org_patterns_6forest(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    seed_limit: Annotated[int, "最多用于 6Forest 挖掘的种子地址数，默认 50000"] = 50000,
+    max_patterns: Annotated[int, "最多返回多少个模式，默认 50"] = 50,
+    save_file: Annotated[bool, "是否将完整模式结果保存到文件"] = True,
+) -> str:
+    """
+    使用 6Forest 对组织历史存活地址进行模式挖掘，输出高密度地址模式（* 表示自由半字节）。
+    """
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if max_patterns <= 0:
+        return "max_patterns 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 6Forest 挖掘。"
+
+    total_seed = len(seeds)
+    seeds = list(dict.fromkeys(seeds))
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        patterns = SixForestMiner().mine_patterns(
+            seeds,
+            max_patterns=max_patterns,
+        )
+    except SixForestError as exc:
+        return f"6Forest 挖掘失败: {exc}"
+    except Exception as exc:
+        return f"6Forest 挖掘失败: {exc}"
+
+    if not patterns:
+        return (
+            f"6Forest 未挖掘出可用模式。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与挖掘种子: {len(seeds):,}\n"
+            "建议：提高 seed_limit。"
+        )
+
+    total = len(patterns)
+    preview_cap = min(20, total)
+    preview = patterns[:preview_cap]
+    lines = [
+        f"组织: {matched}",
+        "策略: 6Forest",
+        f"种子总数: {total_seed:,}",
+        f"参与挖掘种子: {len(seeds):,}",
+        f"输出模式数: {total:,}",
+        "",
+        f"模式预览（前 {preview_cap} 条）:",
+    ]
+    for idx, row in enumerate(preview, start=1):
+        lines.append(
+            f"  {idx}. {row['pattern_colon']}  "
+            f"seed_count={row['seed_count']} free_nibbles={row['free_nibbles']}"
+        )
+
+    if total > preview_cap:
+        lines.append(f"  … 共 {total:,} 条，此处仅展示前 {preview_cap} 条")
+
+    if total > 100:
+        save_file = True
+    if save_file:
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
+        ).strip("_") or "org"
+        out_path = BASE_DIR / f"6forest_patterns_{safe_name}.txt"
+        text_lines: list[str] = []
+        for idx, row in enumerate(patterns, start=1):
+            text_lines.append(
+                f"{idx}\t{row['pattern_colon']}\tseed_count={row['seed_count']}\tfree_nibbles={row['free_nibbles']}"
+            )
+        out_path.write_text("\n".join(text_lines), encoding="utf-8")
+        lines.append(f"\n✅ 完整模式结果已保存到: {out_path}")
+
+    return "\n".join(lines)
+
+
+@tool
+def mine_org_patterns_entropy_ip(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    seed_limit: Annotated[int, "最多用于 Entropy/IP 挖掘的种子地址数，默认 50000"] = 50000,
+    max_patterns: Annotated[int, "最多返回多少个模式，默认 50"] = 50,
+    save_file: Annotated[bool, "是否将完整模式结果保存到文件"] = True,
+) -> str:
+    """
+    使用 Entropy/IP 对组织历史存活地址进行模式挖掘，输出分段规则（常量/范围及覆盖率）。
+    """
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if max_patterns <= 0:
+        return "max_patterns 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 Entropy/IP 挖掘。"
+
+    total_seed = len(seeds)
+    seeds = list(dict.fromkeys(seeds))
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        mined = EntropyIPMiner().mine_patterns(
+            seeds,
+            max_patterns=max_patterns,
+            sample_limit=seed_limit,
+        )
+    except EntropyIPError as exc:
+        return f"Entropy/IP 挖掘失败: {exc}"
+    except Exception as exc:
+        return f"Entropy/IP 挖掘失败: {exc}"
+
+    rules = mined.get("rules", [])
+    all_rules = mined.get("rules_all", rules)
+    rules_total = int(mined.get("rules_total", len(rules)))
+    segments = mined.get("segments", [])
+    encoded_top = mined.get("encoded_top", [])
+
+    if not rules:
+        return (
+            f"Entropy/IP 未挖掘出可用规则。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与挖掘种子: {len(seeds):,}\n"
+            "建议：提高 seed_limit，或补充更多历史存活地址。"
+        )
+
+    preview_cap = min(20, len(rules))
+    preview = rules[:preview_cap]
+    lines = [
+        f"组织: {matched}",
+        "策略: Entropy/IP",
+        f"种子总数: {total_seed:,}",
+        f"参与挖掘种子: {len(seeds):,}",
+        f"分段数: {len(segments)}",
+        f"输出规则数: {rules_total:,}",
+        "",
+        f"规则预览（前 {preview_cap} 条）:",
+    ]
+
+    for idx, row in enumerate(preview, start=1):
+        value = row["value_start"]
+        if row["kind"] == "range":
+            value = f"{row['value_start']}-{row['value_stop']}"
+        lines.append(
+            f"  {idx}. [{row['segment']}] bits {row['bit_start']}-{row['bit_stop']}  "
+            f"{row['kind'].upper()} {value}  coverage={row['coverage_pct']:.2f}%"
+        )
+
+    if rules_total > preview_cap:
+        lines.append(f"  … 共 {rules_total:,} 条，此处仅展示前 {preview_cap} 条")
+
+    if encoded_top:
+        lines.append("\n编码簇（Top 5）：")
+        for code, count in encoded_top[:5]:
+            lines.append(f"  {code}  count={count}")
+
+    if rules_total > 100:
+        save_file = True
+    if save_file:
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
+        ).strip("_") or "org"
+        out_path = BASE_DIR / f"entropy_ip_patterns_{safe_name}.txt"
+        report_lines: list[str] = [
+            f"# Org: {matched}",
+            "# Strategy: Entropy/IP",
+            f"# Seed total: {total_seed}",
+            f"# Seed used: {len(seeds)}",
+            f"# Segments: {len(segments)}",
+            f"# Rules: {rules_total}",
+            "",
+            "## Rules",
+        ]
+        for idx, row in enumerate(all_rules, start=1):
+            value = row["value_start"]
+            if row["kind"] == "range":
+                value = f"{row['value_start']}-{row['value_stop']}"
+            report_lines.append(
+                f"{idx}\tseg={row['segment']}\tbits={row['bit_start']}-{row['bit_stop']}"
+                f"\tkind={row['kind']}\tvalue={value}\tcoverage={row['coverage_pct']:.2f}%"
+            )
+
+        report_lines.extend(
+            [
+                "",
+                "## Segments(raw a1-segments.py)",
+                mined.get("segments_text", "").strip(),
+                "",
+                "## Analysis(raw a2-mining.py)",
+                mined.get("analysis_text", "").strip(),
+            ]
+        )
+        out_path.write_text("\n".join(report_lines).rstrip() + "\n", encoding="utf-8")
+        lines.append(f"\n✅ 完整模式结果已保存到: {out_path}")
+
+    return "\n".join(lines)
+
+
+@tool
+def predict_org_candidates_6graph(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
+    seed_limit: Annotated[int, "最多用于 6Graph 建模的种子地址数，默认 50000"] = 50000,
+    iterations: Annotated[int, "6Graph 离群迭代次数，默认 3"] = 3,
+    threshold: Annotated[int, "6Graph 距离阈值，默认 12"] = 12,
+    max_patterns: Annotated[int, "最多提取多少模式用于生成，默认 300"] = 300,
+    save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
+) -> str:
+    """
+    使用 6Graph 对组织存活地址建模并直接输出候选 IPv6 地址。
+    """
+    if budget <= 0:
+        return "budget 必须 > 0。"
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if iterations < 0:
+        return "iterations 必须 >= 0。"
+    if threshold < 0:
+        return "threshold 必须 >= 0。"
+    if max_patterns <= 0:
+        return "max_patterns 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 6Graph 候选生成。"
+
+    seeds = list(dict.fromkeys(seeds))
+    total_seed = len(seeds)
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        patterns = SixGraphMiner().mine_patterns(
+            seeds,
+            iterations=iterations,
+            threshold=threshold,
+            max_patterns=max_patterns,
+        )
+    except SixGraphError as exc:
+        return f"6Graph 候选生成失败: {exc}"
+    except Exception as exc:
+        return f"6Graph 候选生成失败: {exc}"
+
+    candidates = _generate_candidates_from_wildcard_patterns(
+        patterns,
+        prefix_strs,
+        budget,
+        seeds,
+    )
+    if not candidates:
+        return (
+            f"6Graph 未生成到可用候选地址。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与建模种子: {len(seeds):,}\n"
+            f"模式数: {len(patterns):,}\n"
+            "建议：提高 seed_limit / max_patterns，或降低 threshold。"
+        )
+
+    preview_cap = min(20, len(candidates))
+    lines = [
+        f"组织: {matched}",
+        "策略: 6Graph",
+        f"种子总数: {total_seed:,}",
+        f"参与建模种子: {len(seeds):,}",
+        f"使用模式数: {len(patterns):,}",
+        f"候选地址数: {len(candidates):,}",
+        "",
+        f"候选地址预览（前 {preview_cap} 条）:",
+    ]
+    lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
+
+    if save_file or len(candidates) > 100:
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
+        ).strip("_") or "org"
+        out_path = BASE_DIR / f"candidates_6graph_{safe_name}.txt"
+        out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
+        lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+    return "\n".join(lines)
+
+
+@tool
+def predict_org_candidates_6forest(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
+    seed_limit: Annotated[int, "最多用于 6Forest 建模的种子地址数，默认 50000"] = 50000,
+    max_patterns: Annotated[int, "最多提取多少模式用于生成，默认 300"] = 300,
+    save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
+) -> str:
+    """
+    使用 6Forest 对组织存活地址建模并直接输出候选 IPv6 地址。
+    """
+    if budget <= 0:
+        return "budget 必须 > 0。"
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if max_patterns <= 0:
+        return "max_patterns 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 6Forest 候选生成。"
+
+    seeds = list(dict.fromkeys(seeds))
+    total_seed = len(seeds)
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        patterns = SixForestMiner().mine_patterns(
+            seeds,
+            max_patterns=max_patterns,
+        )
+    except SixForestError as exc:
+        return f"6Forest 候选生成失败: {exc}"
+    except Exception as exc:
+        return f"6Forest 候选生成失败: {exc}"
+
+    candidates = _generate_candidates_from_wildcard_patterns(
+        patterns,
+        prefix_strs,
+        budget,
+        seeds,
+    )
+    if not candidates:
+        return (
+            f"6Forest 未生成到可用候选地址。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与建模种子: {len(seeds):,}\n"
+            f"模式数: {len(patterns):,}\n"
+            "建议：提高 seed_limit 或 max_patterns。"
+        )
+
+    preview_cap = min(20, len(candidates))
+    lines = [
+        f"组织: {matched}",
+        "策略: 6Forest",
+        f"种子总数: {total_seed:,}",
+        f"参与建模种子: {len(seeds):,}",
+        f"使用模式数: {len(patterns):,}",
+        f"候选地址数: {len(candidates):,}",
+        "",
+        f"候选地址预览（前 {preview_cap} 条）:",
+    ]
+    lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
+
+    if save_file or len(candidates) > 100:
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
+        ).strip("_") or "org"
+        out_path = BASE_DIR / f"candidates_6forest_{safe_name}.txt"
+        out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
+        lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+    return "\n".join(lines)
+
+
+@tool
+def predict_org_candidates_entropy_ip(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
+    seed_limit: Annotated[int, "最多用于 Entropy/IP 建模的种子地址数，默认 50000"] = 50000,
+    max_rules_per_segment: Annotated[int, "每个分段用于采样的规则上限，默认 8"] = 8,
+    save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
+) -> str:
+    """
+    使用 Entropy/IP 对组织存活地址建模并直接输出候选 IPv6 地址。
+    """
+    if budget <= 0:
+        return "budget 必须 > 0。"
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if max_rules_per_segment <= 0:
+        return "max_rules_per_segment 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 Entropy/IP 候选生成。"
+
+    seeds = list(dict.fromkeys(seeds))
+    total_seed = len(seeds)
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        mined = EntropyIPMiner().mine_patterns(
+            seeds,
+            max_patterns=100000,
+            sample_limit=seed_limit,
+        )
+    except EntropyIPError as exc:
+        return f"Entropy/IP 候选生成失败: {exc}"
+    except Exception as exc:
+        return f"Entropy/IP 候选生成失败: {exc}"
+
+    rules = mined.get("rules_all", [])
+    candidates = _generate_candidates_from_entropy_rules(
+        rules,
+        prefix_strs,
+        budget,
+        seeds,
+        max_rules_per_segment=max_rules_per_segment,
+    )
+    if not candidates:
+        return (
+            f"Entropy/IP 未生成到可用候选地址。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与建模种子: {len(seeds):,}\n"
+            f"规则数: {len(rules):,}\n"
+            "建议：提高 seed_limit，或增大 max_rules_per_segment。"
+        )
+
+    preview_cap = min(20, len(candidates))
+    lines = [
+        f"组织: {matched}",
+        "策略: Entropy/IP",
+        f"种子总数: {total_seed:,}",
+        f"参与建模种子: {len(seeds):,}",
+        f"分段数: {len(mined.get('segments', [])):,}",
+        f"规则数: {len(rules):,}",
+        f"候选地址数: {len(candidates):,}",
+        "",
+        f"候选地址预览（前 {preview_cap} 条）:",
+    ]
+    lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
+
+    if save_file or len(candidates) > 100:
+        safe_name = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
+        ).strip("_") or "org"
+        out_path = BASE_DIR / f"candidates_entropy_ip_{safe_name}.txt"
+        out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
+        lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+    return "\n".join(lines)
+
+
+@tool
+def predict_candidates_from_file(
+    file_path: Annotated[str, "种子地址文件绝对路径（每行一个 IPv6）"],
+    algorithm: Annotated[str, "算法: 6graph / 6forest / entropy_ip"] = "entropy_ip",
+    budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
+    seed_limit: Annotated[int, "最多用于建模的种子地址数，默认 50000"] = 50000,
+    prefix_filter: Annotated[str, "可选：仅保留该 CIDR 前缀内地址，如 2001:da8:7005::/48"] = "",
+    save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
+) -> str:
+    """
+    直接使用本地种子文件进行地址预测，并返回候选 IPv6 地址（支持 6Graph/6Forest/Entropy-IP）。
+    """
+    if budget <= 0:
+        return "budget 必须 > 0。"
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+
+    algo = algorithm.strip().lower().replace("-", "_")
+    if algo not in {"6graph", "6forest", "entropy_ip"}:
+        return "algorithm 仅支持: 6graph / 6forest / entropy_ip。"
+
+    seeds = _read_ipv6_lines_from_file(file_path)
+    if len(seeds) < 2:
+        return f"文件可用种子地址不足（{len(seeds)} 条），至少需要 2 条。"
+    total_seed = len(seeds)
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    prefixes: list[str] = []
+    if prefix_filter.strip():
+        prefixes = [prefix_filter.strip()]
+        try:
+            ipaddress.ip_network(prefixes[0], strict=False)
+        except ValueError as exc:
+            return f"prefix_filter 非法: {exc}"
+
+    try:
+        if algo == "6graph":
+            patterns = SixGraphMiner().mine_patterns(
+                seeds, iterations=3, threshold=12, max_patterns=300
+            )
+            candidates = _generate_candidates_from_wildcard_patterns(
+                patterns, prefixes, budget, seeds
+            )
+            meta = f"模式数: {len(patterns):,}"
+            algo_name = "6Graph"
+        elif algo == "6forest":
+            patterns = SixForestMiner().mine_patterns(
+                seeds, max_patterns=300
+            )
+            candidates = _generate_candidates_from_wildcard_patterns(
+                patterns, prefixes, budget, seeds
+            )
+            meta = f"模式数: {len(patterns):,}"
+            algo_name = "6Forest"
+        else:
+            mined = EntropyIPMiner().mine_patterns(
+                seeds, max_patterns=100000, sample_limit=seed_limit
+            )
+            rules = mined.get("rules_all", [])
+            candidates = _generate_candidates_from_entropy_rules(
+                rules, prefixes, budget, seeds, max_rules_per_segment=8
+            )
+            meta = f"分段数: {len(mined.get('segments', [])):,}, 规则数: {len(rules):,}"
+            algo_name = "Entropy/IP"
+    except Exception as exc:
+        return f"{algo} 候选生成失败: {exc}"
+
+    if not candidates:
+        return (
+            f"{algo_name} 未生成到可用候选地址。\n"
+            f"输入文件: {file_path}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与建模种子: {len(seeds):,}\n"
+            f"{meta}\n"
+            "建议：去掉或放宽 prefix_filter，或提高 seed_limit。"
+        )
+
+    preview_cap = min(20, len(candidates))
+    lines = [
+        f"输入文件: {file_path}",
+        f"策略: {algo_name}",
+        f"种子总数: {total_seed:,}",
+        f"参与建模种子: {len(seeds):,}",
+        meta,
+        f"候选地址数: {len(candidates):,}",
+        "",
+        f"候选地址预览（前 {preview_cap} 条）:",
+    ]
+    lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
+
+    if save_file or len(candidates) > 100:
+        src = Path(file_path)
+        safe_stem = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in src.stem
+        ).strip("_") or "seed"
+        out_path = src.parent / f"candidates_{algo}_{safe_stem}.txt"
+        out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
+        lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
     return "\n".join(lines)
 
 
@@ -587,6 +1478,24 @@ def _resolve_mixed_lines(
                 seen.add(line)
                 result.append(line)
     return result
+
+
+def _read_ipv6_lines_from_file(file_path: str) -> list[str]:
+    path = Path(file_path)
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in lines:
+        ip = _canonical_ipv6(raw.strip())
+        if not ip:
+            continue
+        if ip in seen:
+            continue
+        seen.add(ip)
+        out.append(ip)
+    return out
 
 
 @tool
@@ -725,6 +1634,13 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
 - list_organizations   : 列出所有可查询的组织
 - query_org_stats      : 查询某组织的 IPv6 地址空间大小与已扫描存活地址数（含前 20 条示例）
 - query_org_alive_ips  : 从 scanner 数据库直接获取某组织的完整存活地址列表，可保存到文件
+- mine_org_patterns_6graph : 使用 6Graph 对组织存活地址做模式挖掘
+- mine_org_patterns_6forest: 使用 6Forest 对组织存活地址做模式挖掘
+- mine_org_patterns_entropy_ip: 使用 Entropy/IP 对组织存活地址做模式挖掘
+- predict_org_candidates_6graph : 使用 6Graph 直接生成候选 IPv6 地址
+- predict_org_candidates_6forest: 使用 6Forest 直接生成候选 IPv6 地址
+- predict_org_candidates_entropy_ip: 使用 Entropy/IP 直接生成候选 IPv6 地址
+- predict_candidates_from_file: 对本地种子文件直接做候选地址生成
 - submit_scan          : 提交 IPv6 地址列表（支持逐行裸 IP、CIDR 网段、混合或文件路径）
 - submit_scan_prefix   : 专门用于提交一个或多个 CIDR 网段进行扫描，支持自定义采样预算
 - get_batch_status     : 查询扫描批次的当前进度
@@ -733,19 +1649,33 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
 交互原则：
 1. 当用户询问某组织的存活地址时，优先调用 query_org_alive_ips 从 scanner 数据库直接查询。
 2. 当用户提供 CIDR 网段（含 '/' 的字符串）要求扫描时，调用 submit_scan_prefix；若用户提供混合输入则调用 submit_scan。
-3. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
-4. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
-5. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
+3. 当用户要求“模式挖掘/聚类地址规律”时，默认调用 mine_org_patterns_6graph；
+   若用户明确要求 6Forest，则调用 mine_org_patterns_6forest；
+   若用户明确要求 Entropy/IP（或 entropy-ip），则调用 mine_org_patterns_entropy_ip。
+4. 当用户要求“地址预测/生成候选地址”时，默认调用 predict_org_candidates_6graph；
+   若用户明确要求 6Forest，则调用 predict_org_candidates_6forest；
+   若用户明确要求 Entropy/IP（或 entropy-ip），则调用 predict_org_candidates_entropy_ip。
+5. 用户直接给出本地种子文件路径时，优先调用 predict_candidates_from_file。
+6. 对所有地址预测任务，最终都要返回候选地址结果，并提示候选文件保存路径。
+7. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
+8. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
+9. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
    工具会自动将完整列表保存到文件并返回文件路径，切勿将海量 IP 列表直接输出到对话中。
-6. 完成一项任务后，主动询问是否需要进一步操作。
+10. 完成一项任务后，主动询问是否需要进一步操作。
 """
 
 
 def build_agent():
     # 显式传入 httpx client，使用 HTTP 代理（绕过系统 socks5h 环境变量）
     _proxy = "http://127.0.0.1:7890"
-    http_client       = httpx.Client(proxy=_proxy)
-    http_async_client = httpx.AsyncClient(proxy=_proxy)
+    llm_timeout = httpx.Timeout(
+        connect=30.0,
+        read=LLM_HTTP_TIMEOUT_SEC,
+        write=LLM_HTTP_TIMEOUT_SEC,
+        pool=LLM_HTTP_TIMEOUT_SEC,
+    )
+    http_client       = httpx.Client(proxy=_proxy, timeout=llm_timeout)
+    http_async_client = httpx.AsyncClient(proxy=_proxy, timeout=llm_timeout)
 
     llm = ChatOpenAI(
         model=LLM_MODEL,
@@ -760,6 +1690,13 @@ def build_agent():
         list_organizations,
         query_org_stats,
         query_org_alive_ips,
+        mine_org_patterns_6graph,
+        mine_org_patterns_6forest,
+        mine_org_patterns_entropy_ip,
+        predict_org_candidates_6graph,
+        predict_org_candidates_6forest,
+        predict_org_candidates_entropy_ip,
+        predict_candidates_from_file,
         submit_scan,
         submit_scan_prefix,
         get_batch_status,
