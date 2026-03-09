@@ -502,9 +502,9 @@ def _reg_file(uid: str, path: str) -> str | None:
     dest = _next_available_path(uid_dl_dir / file_name)
     try:
         shutil.copy2(str(p), str(dest))
-        target = dest
+        target = dest.resolve()
     except Exception:
-        target = p
+        return None
 
     with _db() as conn:
         conn.execute(
@@ -514,13 +514,48 @@ def _reg_file(uid: str, path: str) -> str | None:
     return str(target)
 
 
-def _parse_files(uid: str, reply: str) -> list[str]:
+def _organize_reply_file_links(
+    uid: str,
+    reply: str,
+    *,
+    wait_timeout_sec: float = 0.0,
+) -> tuple[str, list[str], list[str]]:
+    """
+    将回复中出现的绝对路径统一整理到 download/<uid>/ 并回写路径。
+    返回：(rewritten_reply, registered_download_paths, discovered_paths)。
+    """
+    discovered = _extract_file_paths(reply)
+    if not discovered:
+        return reply, [], []
+
+    if wait_timeout_sec > 0:
+        ready_paths = _wait_until_files_ready(discovered, wait_timeout_sec)
+    else:
+        ready_paths = [p for p in discovered if Path(p).is_file()]
+
+    path_map: dict[str, str] = {}
     registered: list[str] = []
-    for m in _extract_file_paths(reply):
-        r = _reg_file(uid, m)
-        if r:
-            registered.append(r)
-    return registered
+    for src in ready_paths:
+        dst = _reg_file(uid, src)
+        if not dst:
+            continue
+        if not _path_under_root(Path(dst), DOWNLOAD_DIR):
+            continue
+        path_map[src] = dst
+        registered.append(dst)
+
+    rewritten = reply
+    # 优先替换长路径，避免短路径误替换
+    for src in sorted(list(dict.fromkeys(discovered)), key=len, reverse=True):
+        dst = path_map.get(src)
+        if dst:
+            rewritten = rewritten.replace(src, dst)
+        else:
+            # 未能归档到 download 的路径不再作为链接输出
+            rewritten = rewritten.replace(src, f"未归档文件({Path(src).name})")
+
+    return rewritten, list(dict.fromkeys(registered)), discovered
+
 
 # ── Chat history persistence ──────────────────────────────────
 
@@ -841,18 +876,12 @@ def api_chat():
         }
         predicted = any(t in prediction_tools for t in tools)
 
-        discovered_paths = _extract_file_paths(reply)
-        if predicted and discovered_paths:
-            ready_paths = _wait_until_files_ready(discovered_paths, FILE_READY_TIMEOUT_SEC)
-        else:
-            ready_paths = [p for p in discovered_paths if Path(p).is_file()]
-
-        registered_paths: list[str] = []
-        for p in ready_paths:
-            rp = _reg_file(uid, p)
-            if rp:
-                registered_paths.append(rp)
-        registered_paths = list(dict.fromkeys(registered_paths))
+        wait_timeout = FILE_READY_TIMEOUT_SEC if predicted else 0.0
+        reply, registered_paths, discovered_paths = _organize_reply_file_links(
+            uid,
+            reply,
+            wait_timeout_sec=wait_timeout,
+        )
 
         if predicted and registered_paths:
             links_block = "\n".join(f"- {p}" for p in registered_paths)
@@ -875,8 +904,6 @@ def api_chat():
             user_record += f"\n[附件] {attached_file_path}"
         _db_save_msg(uid, "human", user_record)
         _db_save_msg(uid, "ai", reply, tools)
-        if not registered_paths:
-            _parse_files(uid, reply)
         return jsonify({"reply":reply,"tool_calls":tools})
     except Exception as e: return jsonify({"error":str(e)}),500
 
