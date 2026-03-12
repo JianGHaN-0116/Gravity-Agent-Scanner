@@ -446,7 +446,7 @@ Web 常用接口包括：
 - 6Forest: `An Ensemble Learning-based Approach to Target Generation for Internet-wide IPv6 Scanning`, INFOCOM 2022
 - 6Graph: `A graph-theoretic approach to address pattern mining for Internet-wide IPv6 scanning`, Computer Networks 2022
 - Entropy/IP: `Uncovering Structure in IPv6 Addresses`, IMC 2016
-- 6Sense: 面向 IPv6 目标生成与扫描闭环的相关研究实现
+- 6Sense: 6Sense: 'Internet-Wide IPv6 Scanning and its Security Applications.', USENIX Security 2024
 
 如果你把这个仓库当成“若干论文代码的合集”，会低估它。
 
