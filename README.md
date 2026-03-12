@@ -1,93 +1,279 @@
 # GravityAgent
 
-面向 `gravity-scanner` 的 IPv6 情报查询与扫描前端，提供两种使用方式：
+一个面向 IPv6 扫描场景的工程化平台：把研究型地址生成算法、批量扫描系统、组织情报查询、多用户 Web 入口和文件归档串成一个闭环。
 
-- 命令行 Agent（`agent.py`）：适合快速对话式查询与批次提交
-- Web 平台（`web_app.py`）：适合多用户、权限管理、文件上传与结果归档
+它不是单独复现某一篇论文，而是把 `6Graph`、`6Forest`、`Entropy/IP`、`6Sense` 和 `gravity-scanner` 接到同一套可运行、可追踪、可落库的工作流里。
 
-项目默认读取共享目录 `/home/mlnba4090/final` 下的扫描数据（`master.db` 与 `data/batch_*.db`）。
+## 这项目到底解决什么问题
 
-## 1. 核心能力
+传统 IPv6 扫描有两个难点：
 
-- 组织情报查询：按组织名查询 ASN、前缀、理论地址空间与历史存活地址
-- 地址模式挖掘：按组织调用 6Graph/6Forest/Entropy-IP 挖掘地址规律
-- 地址预测：按组织调用 6Graph/6Forest/Entropy-IP 生成候选 IPv6 地址
-- 扫描提交：支持 IPv6 地址、CIDR 网段、混合输入与文件上传
-- 批次追踪：查看批次状态、进度、命中率与存活数
-- 存活结果导出：按批次下载存活 IP 列表
-- 普通用户注册后需管理员审批（Web）
-- 管理员可启用/禁用用户（Web）
-- 管理员可查看系统队列与用户对话记录（Web）
-- 文件隔离（Web）：上传与下载目录按用户隔离，权限受控
+1. 地址空间极大，不能像 IPv4 那样直接全网枚举。
+2. 研究代码通常只负责“生成候选地址”，很少直接解决“如何和真实扫描系统打通、如何追踪批次、如何给多人使用”。
 
-## 2. 目录结构
+GravityAgent 解决的是第二个问题，并尽量把第一个问题做成可落地系统：
+
+- 从已有扫描结果中提取组织相关的存活 IPv6 地址
+- 用多种算法做地址模式挖掘和候选生成
+- 自动把候选地址提交给扫描器
+- 把扫描结果写回 SQLite
+- 通过命令行或 Web 持续查询、导出、复用
+
+一句话概括：
+
+> 这是一个“IPv6 目标生成 + 扫描执行 + 结果回收 + 多用户交互”的统一平台。
+
+## 核心能力
+
+- 组织情报查询：按组织名查看 ASN、前缀、理论地址空间、历史存活地址
+- 模式挖掘：对组织或种子地址调用 `6Graph`、`6Forest`、`Entropy/IP`
+- 候选生成：基于上述算法或 `6Sense` 生成新的 IPv6 候选地址
+- 自动扫描闭环：生成结果后自动提交到 `gravity-scanner`
+- 批次追踪：查看批次状态、进度、命中数、结果导出
+- Web 平台：注册审批、用户隔离、聊天历史、文件上传下载、后台任务
+- 命令行 Agent：更适合调试、研究实验、快速联动
+
+## 系统架构
+
+```text
+User / Browser / CLI
+        |
+        v
+  agent/web_app.py   agent/agent.py
+        |                  |
+        +--------+---------+
+                 |
+                 v
+          Agent orchestration
+    (tool routing + result formatting)
+                 |
+     +-----------+------------+-------------+
+     |           |            |             |
+     v           v            v             v
+  6Graph      6Forest    Entropy/IP      6Sense
+     \           |            |             /
+      +----------+------------+------------+
+                             |
+                             v
+                    candidate IPv6 targets
+                             |
+                             v
+                      gravity-scanner
+                             |
+              +--------------+---------------+
+              |                              |
+              v                              v
+          master.db                  data/batch_<id>.db
+```
+
+这套结构里最重要的设计不是“接了很多算法”，而是统一了它们的输入输出语义：
+
+- 上游研究代码负责模式挖掘或候选生成
+- `agent/` 负责把它们包装成稳定的工程接口
+- `gravity-scanner` 负责真实扫描和结果持久化
+- Web/CLI 负责交互、权限、归档和展示
+
+## 仓库结构
 
 ```text
 final/
-├── master.db                      # gravity-scanner 主库（批次摘要）
-├── data/
-│   └── batch_<id>.db              # 各批次扫描结果
-└── agent/
-    ├── agent.py                   # 命令行 Agent（LangGraph ReAct）
-    ├── web_app.py                 # Flask Web 应用（多用户版）
-    ├── sixgraph.py                # 6Graph 模式挖掘适配层
-    ├── sixforest.py               # 6Forest 模式挖掘适配层
-    ├── entropy_ip.py              # Entropy/IP 模式挖掘适配层
-    ├── org_ipv6_mapping.json      # 组织 -> ASN/IPv6 前缀映射
-    ├── templates/
-    │   └── index.html             # Web 前端页面
-    ├── users.db                   # Web 用户/配置/历史（运行后生成）
-    └── .secret_key                # Flask session 密钥（运行后生成）
+├── README.md
+├── docs/
+│   └── technical_report.md        # 更完整的技术说明
+├── agent/
+│   ├── agent.py                   # 命令行 Agent
+│   ├── web_app.py                 # Flask Web 平台
+│   ├── runtime_paths.py           # 运行期路径规范
+│   ├── sixgraph.py                # 6Graph 适配层
+│   ├── sixforest.py               # 6Forest 适配层
+│   ├── entropy_ip.py              # Entropy/IP 适配层
+│   ├── sixsense.py                # 6Sense 适配层
+│   ├── sixsense_bridge.py         # 6Sense 桥接执行逻辑
+│   ├── sixsense_train.py          # 6Sense 训练辅助逻辑
+│   ├── org_ipv6_mapping.json      # 组织到 ASN/前缀映射
+│   └── templates/index.html       # Web 前端
+├── gravity-scanner/               # Rust 扫描系统
+├── 6Graph/                        # 6Graph 源码
+├── 6Forest/                       # 6Forest 源码
+├── entropy-ip/                    # Entropy/IP 源码
+├── 6SENSE/                        # 6Sense 代码和静态资产
+├── master.db                      # 批次摘要库
+├── data/                          # 每个批次的结果库
+├── runs/                          # 统一运行期产物
+├── upload/                        # Web 上传目录
+└── download/                      # Web 下载目录
 ```
 
-## 3. 环境依赖
+## 你应该先理解的 4 个组件
 
-### 3.1 系统依赖
+### 1. `gravity-scanner`
 
-- Python 3.9+
-- `curl`（用于提交扫描批次）
-- 可访问中的 `gravity-scanner` 服务（默认 `http://127.0.0.1:3000`）
+底层扫描系统，Rust 编写，负责：
 
-### 3.2 Python 依赖
+- 批次创建
+- 任务分发
+- 结果回收
+- SQLite 落库
+- 导出文本结果
+
+它是“执行层”，不是“算法层”。
+
+### 2. `agent/agent.py`
+
+命令行 Agent，负责：
+
+- 理解自然语言请求
+- 选择合适的算法工具
+- 生成候选地址或模式文件
+- 自动提交扫描
+- 返回文件路径和批次号
+
+它是“编排层”。
+
+### 3. `agent/web_app.py`
+
+多用户 Web 入口，负责：
+
+- 注册、审批、登录
+- 每用户模型配置隔离
+- 上传下载隔离
+- 长任务后台执行
+- 聊天历史保存
+
+它是“平台层”。
+
+### 4. `agent/sixsense.py` 等适配层
+
+这些文件把研究代码封装成统一接口，解决的问题包括：
+
+- 输入格式规范化
+- 中间文件目录管理
+- 训练/生成路径组织
+- 子进程调用与日志归档
+- 不同算法输出格式对齐
+
+它们是“研究代码到生产代码之间的胶水层”。
+
+## 支持的算法
+
+### 地址模式挖掘 / 候选生成
+
+- `6Graph`
+- `6Forest`
+- `Entropy/IP`
+- `6Sense`
+
+### 背后的工程差异
+
+- `6Graph` / `6Forest` / `Entropy/IP` 更适合做离线模式分析和候选生成
+- `6Sense` 更接近完整的“训练 + 生成 + 在线扫描 + 去别名”流程
+- 本项目把它们都统一包装成 Agent 可调用工具
+
+## 数据流是怎么跑起来的
+
+一个典型流程如下：
+
+1. 用户输入“为某组织生成候选 IPv6 地址并扫描”
+2. Agent 查询该组织历史存活地址
+3. Agent 选择算法，例如 `6Graph` 或 `6Sense`
+4. 算法适配层生成模式文件或候选地址文件
+5. Agent 自动把候选地址提交给 `gravity-scanner`
+6. `gravity-scanner` 创建批次并执行扫描
+7. 结果写入 `master.db` 和 `data/batch_<id>.db`
+8. Web 或 CLI 再次查询批次结果并导出存活地址
+
+这意味着“预测”在这里不是纯离线实验，而是可追踪的线上闭环。
+
+## 快速开始
+
+### 1. 基本依赖
+
+- Python `3.9+`
+- Rust 工具链（如果需要构建 `gravity-scanner`）
+- SQLite
+- `curl`
+
+Python 依赖可按下面安装：
 
 ```bash
 pip install flask httpx langchain-core langchain-openai langgraph numpy networkx scikit-learn
 ```
 
-## 4. 快速启动
+如果要跑 `6Sense`，还需要一个可用的 Python 环境满足：
 
-### 4.1 启动 Web 平台（推荐）
+- `tensorflow`
+- `pyasn`
+- `pytricia`
+
+### 2. 启动 Web 平台
 
 ```bash
 cd /home/mlnba4090/final/agent
 python3 web_app.py
 ```
 
-默认监听 `0.0.0.0:8080`，可通过环境变量修改：
+默认监听 `0.0.0.0:8080`。
 
 ```bash
 PORT=9000 python3 web_app.py
 ```
 
-首次启动会自动创建管理员账号：
+首次启动会创建管理员账号：
 
 - 用户名：`admin`
-- 初始密码：`admin123`
+- 密码：`admin123`
 
-建议首次登录后立即修改密码。
+上线前必须改掉。
 
-### 4.2 启动命令行 Agent
+### 3. 启动命令行 Agent
 
 ```bash
 cd /home/mlnba4090/final/agent
 python3 agent.py
 ```
 
-命令行模式适合单人调试或脚本联动；Web 模式更适合生产使用与多用户协作。
+### 4. 构建并运行扫描器
 
-## 5. 配置说明
+如果需要单独启动扫描器：
 
-Web 端支持按用户保存模型与扫描配置，主要字段包括：
+```bash
+cd /home/mlnba4090/final/gravity-scanner
+cargo run --release
+```
+
+默认会使用仓库根目录下的：
+
+- `master.db`
+- `data/`
+
+## 运行期目录约定
+
+这个项目一个很重要的工程约束是：固定资产和运行期产物分离。
+
+### 固定资产
+
+- `6Graph/`
+- `6Forest/`
+- `entropy-ip/`
+- `6SENSE/`
+
+### 运行期产物
+
+- `runs/agent/exports/`：对用户可见的导出结果
+- `runs/agent/tmp/`：扫描前临时目标文件
+- `runs/agent/entropy_ip/`：Entropy/IP 中间结果
+- `runs/6sense/train/`：6Sense 训练目录
+- `runs/6sense/generation/`：6Sense 生成目录
+- `upload/<uid>/`：用户上传隔离目录
+- `download/<uid>/`：用户下载隔离目录
+
+路径规范由 [agent/runtime_paths.py](/home/mlnba4090/final/agent/runtime_paths.py) 统一管理。
+
+## 关键配置
+
+### Web / Agent 配置
+
+常用字段：
 
 - `llm_api_key`
 - `llm_base_url`
@@ -96,68 +282,174 @@ Web 端支持按用户保存模型与扫描配置，主要字段包括：
 - `proxy_url`
 - `enable_proxy`
 
-在界面中的「API 配置」页可在线更新，保存后对应用户的 Agent 会自动重建。
+Web 界面里可以按用户单独配置，保存后会自动重建该用户对应的 Agent。
 
-## 6. 主要接口（Web）
+### 6Sense 配置
 
-以下为常用接口分组（完整实现见 `web_app.py`）：
+`6Sense` 是这个仓库里依赖最重、链路最长的一部分。常用环境变量包括：
 
-- 认证与账号：`POST /api/auth/login`、`POST /api/auth/logout`、`POST /api/register`、`POST /api/auth/change_password`
-- 对话：`POST /api/chat`、`POST /api/chat/reset`、`GET /api/chat/history`
-- 扫描：`POST /api/scan/upload`、`GET /api/scan/queue/<token>`、`GET /api/scan/status/<batch_id>`、`GET /api/scan/batches`、`GET /api/scan/batch/<batch_id>/download`
-- 文件：`GET /api/files`、`GET /api/download?path=...`
-- 管理员：`GET /api/admin/pending`、`POST /api/admin/approve/<reg_id>`、`POST /api/admin/reject/<reg_id>`、`GET /api/admin/users`、`POST /api/admin/users/<uid>/status`、`GET /api/admin/chat_logs`、`GET /api/admin/chat_logs/download`
+- `SIXSENSE_HOME`
+- `SIXSENSE_PYTHON`
+- `SIXSENSE_CHECKPOINT_DIR`
+- `SIXSENSE_LSTM_CHECKPOINT`
+- `SIXSENSE_PFX2AS_FILE`
+- `SIXSENSE_ALIAS_PREFIX_FILE`
+- `SIXSENSE_SCANV6_PATH`
+- `SIXSENSE_ALIASV6_PATH`
+- `SIXSENSE_TRAIN_EPOCHS`
 
-## 7. 扩展指南
+当前实现支持：
 
-### 7.1 扩展组织映射
+- 自动检查 `tensorflow + pyasn + pytricia` 环境
+- 自动将原始 `pfx2as` 预处理为 rounded 格式
+- 基于规范化种子集哈希复用 checkpoint
+- 缺少模型时自动训练 SID LSTM
 
-编辑 `org_ipv6_mapping.json`，新增组织条目：
+## 关于 6Sense 静态资产
 
-```json
-"YourOrg": {
-  "asn": ["AS12345"],
-  "prefixes": [
-    {
-      "prefix": "2001:db8::/32",
-      "address_space": "79228162514264337593543950336"
-    }
-  ]
-}
+`6Sense` 依赖的不只是源码，还包括一些大体积静态文件，例如：
+
+- `routeviews-*.pfx2as`
+- rounded 后的 `pfx2as`
+- checkpoint
+- alias prefix 文件
+
+其中部分大文件不适合直接放进 GitHub 标准仓库。当前仓库中：
+
+- `6SENSE/routeviews-rv6-20260309-1200.pfx2as`
+- `6SENSE/routeviews-rv6-20260309-1200.pfx2as.rounded`
+
+已经保留。
+
+但 `6SENSE/aliased-prefixes.txt` 没有提交到当前仓库。如果你要启用 6Sense 的 alias 过滤流程，需要自行准备该文件，并通过默认路径或 `SIXSENSE_ALIAS_PREFIX_FILE` 指向它。
+
+## 常见使用场景
+
+### 场景 1：按组织做模式挖掘
+
+示例：
+
+```text
+对 UJN 的存活地址用 6Forest 做模式挖掘
 ```
 
-## 8. 常见问题
+适合：
 
-### Q1: 提交扫描时报 Scanner 不可达
+- 看组织地址分配规律
+- 先分析模式，再决定是否生成候选地址
 
-- 检查 `gravity-scanner` 是否运行
-- 检查 `scanner_api` 配置是否正确
-- 在 Web 的「API 配置」页点击连通性测试
+### 场景 2：按组织生成候选并自动扫描
 
-### Q2: 查询不到批次或存活地址
+示例：
 
-- 确认 `master.db` 与 `data/batch_*.db` 位于程序配置的 `BASE_DIR` 下
-- 确认批次确实完成扫描，且对应结果库中有 `scan_results` 数据
+```text
+为 CERN 生成 IPv6 候选地址并提交扫描
+```
 
-### Q3: Windows 本地路径与默认 Linux 路径不一致
+适合：
 
-当前代码中 `BASE_DIR` 默认写死为 `/home/mlnba4090/final`。如在其他环境部署，请在 `agent.py` 和 `web_app.py` 中同步修改该路径。
+- 想快速得到新的扫描批次
+- 希望把算法输出直接接到执行层
 
-## 9. 安全建议
+### 场景 3：对本地种子文件直接预测
 
-- 不要在代码仓库中保存真实生产 `API Key`
-- 部署时请替换默认管理员密码
-- 建议将 `users.db` 与上传目录纳入备份与访问控制策略
+示例：
 
+```text
+用 /path/to/seeds.txt 生成候选地址并扫描
+```
 
-## 10. 所用到的公开算法
-### Algorithmic Categories
-* [6Forest: An Ensemble Learning-based Approach to Target Generation for Internet-wide IPv6 Scanning](https://ieeexplore.ieee.org/document/9796925) Tao Yang. `INFOCOM 2022` [[code]](https://github.com/Lab-ANT/6Forest)
-* [6Graph: : A graph-theoretic approach to address pattern mining for Internet-wide IPv6 scanning](https://dl.acm.org/doi/10.1016/j.comnet.2021.108666). Tao Yang. `Computer Networks 2022`[[code]](https://github.com/Lab-ANT/6Graph)
-#### Statistical & Density-based
-* [Entropy/IP: Uncovering Structure in IPv6 Addresses](https://www.entropy-ip.com/2016-v6structures.pdf). Paweł Foremski. `IMC 2016` [[code]](https://github.com/akamai/entropy-ip/)
-### Generation Paradigms
-#### Static Generation
-* Entropy (Entropy/IP)
-* 6Graph
-* 6Forest
+适合：
+
+- 研究实验
+- 已有私有种子集
+- 需要绕过组织映射直接测试算法
+
+## 主要接口
+
+Web 常用接口包括：
+
+- `POST /api/auth/login`
+- `POST /api/auth/logout`
+- `POST /api/register`
+- `POST /api/chat`
+- `GET /api/chat/history`
+- `POST /api/scan/upload`
+- `GET /api/scan/status/<batch_id>`
+- `GET /api/scan/batches`
+- `GET /api/scan/batch/<batch_id>/download`
+- `GET /api/admin/pending`
+- `GET /api/admin/users`
+- `GET /api/admin/chat_logs`
+
+完整实现可见 [agent/web_app.py](/home/mlnba4090/final/agent/web_app.py)。
+
+## 为什么这个仓库“技术含量高”
+
+不是因为它堆了很多模型，而是因为它把研究型代码真正工程化了：
+
+- 统一了不同算法的输入输出协议
+- 把“生成目标”接成“生成 -> 扫描 -> 回收 -> 导出”的闭环
+- 兼容 CLI 与多用户 Web 两种入口
+- 对运行期路径、临时文件、训练目录、归档文件做了规范化管理
+- 用 SQLite 让批次结果具备可查询、可重放、可追踪的特性
+- 在 `6Sense` 这种高依赖算法上补足了环境探测、自动训练和资产管理
+
+这类工作通常不会出现在论文里，但决定了系统是否真的能跑、能维护、能扩展。
+
+## 适合谁用
+
+- 做 IPv6 地址模式研究的人
+- 需要把研究算法接入真实扫描系统的人
+- 想做组织级 IPv6 资产发现的人
+- 需要多用户、可追踪、可归档 IPv6 扫描平台的人
+
+## 常见问题
+
+### 1. 为什么 Web 能跑，但 6Sense 不能跑
+
+因为 Web 只依赖 Python 基础环境；`6Sense` 还依赖：
+
+- `tensorflow`
+- `pyasn`
+- `pytricia`
+- checkpoint
+- `pfx2as` 文件
+- `scanv6` / `aliasv6` 二进制
+
+它不是“装上 Python 包就能跑”的轻量模块。
+
+### 2. 为什么查询不到某组织数据
+
+优先检查两件事：
+
+- `agent/org_ipv6_mapping.json` 里是否有该组织
+- `master.db` 和 `data/batch_<id>.db` 里是否已有相关扫描结果
+
+### 3. 为什么生成了候选地址，但结果为空
+
+可能原因包括：
+
+- 生成算法对当前种子集不适配
+- 扫描器没有真正运行
+- 批次还没完成
+- 目标段命中率本来就极低
+- 结果库写入失败或尚未导出
+
+## 进一步阅读
+
+- 技术报告：[docs/technical_report.md](/home/mlnba4090/final/docs/technical_report.md)
+- Agent 说明：[agent/README.md](/home/mlnba4090/final/agent/README.md)
+
+## 参考算法与论文
+
+- 6Forest: `An Ensemble Learning-based Approach to Target Generation for Internet-wide IPv6 Scanning`, INFOCOM 2022
+- 6Graph: `A graph-theoretic approach to address pattern mining for Internet-wide IPv6 scanning`, Computer Networks 2022
+- Entropy/IP: `Uncovering Structure in IPv6 Addresses`, IMC 2016
+- 6Sense: 面向 IPv6 目标生成与扫描闭环的相关研究实现
+
+如果你把这个仓库当成“若干论文代码的合集”，会低估它。
+
+更准确的理解是：
+
+> 它是一个把 IPv6 地址挖掘研究成果包装成可运行扫描平台的系统工程仓库。
