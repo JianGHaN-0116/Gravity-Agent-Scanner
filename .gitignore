@@ -33,3 +33,9 @@ alive_*.txt
 
 # 环境变量文件
 .env
+.pfx2as
+aliased-prefixes.txt
+.pdf
+
+dnslog/
+runs/

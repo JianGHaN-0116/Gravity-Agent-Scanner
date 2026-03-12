@@ -5,13 +5,15 @@ web_app.py — GravityAgent Web Interface  (Multi-User Edition)
 from __future__ import annotations
 
 import hashlib, heapq, json, os, re, secrets, shutil, sqlite3, subprocess
-import tempfile, threading, time
+import threading, time
+import uuid
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
 
 import httpx
 from flask import Flask, g, jsonify, render_template, request, send_file, session
+from runtime_paths import agent_temp_path, ensure_runtime_roots
 
 BASE_DIR     = Path("/home/mlnba4090/final")
 BATCH_DB_DIR = BASE_DIR / "data"
@@ -33,6 +35,10 @@ MAX_SIZE_USER  = 500 * 1024 ** 2  # 500 MB
 LLM_HTTP_TIMEOUT_SEC = float(os.getenv("LLM_HTTP_TIMEOUT_SEC", "7200"))
 FILE_READY_TIMEOUT_SEC = float(os.getenv("FILE_READY_TIMEOUT_SEC", "43200"))
 FILE_READY_POLL_SEC = float(os.getenv("FILE_READY_POLL_SEC", "1.0"))
+CHAT_JOB_SYNC_WAIT_SEC = float(os.getenv("CHAT_JOB_SYNC_WAIT_SEC", "2.0"))
+CHAT_JOB_RETENTION_SEC = float(os.getenv("CHAT_JOB_RETENTION_SEC", "86400"))
+
+ensure_runtime_roots()
 
 DEFAULT_CONFIG = {
     "llm_api_key":  "sk-cp-Kjf5d55fJBy7Vg9eMOysMUoKX8dhPQyKSwGwQNkSMJ6BuSdGzy7xwJVLhnCiRpiHSW1wCE2Pp12YRLVsHSjBgFrBvtmHjIyzUN6eg69XhgA-KNJWFY8855g",
@@ -197,6 +203,8 @@ _agent_cache: dict[str,object] = {}
 _agent_lock  = threading.Lock()
 _conv_hist:  dict[str,list]   = {}
 _conv_lock   = threading.Lock()
+_chat_jobs: dict[str,dict] = {}
+_chat_jobs_lock = threading.Lock()
 
 def _get_cfg(uid: str) -> dict:
     with _db() as conn:
@@ -213,10 +221,22 @@ def _save_cfg(uid: str, cfg: dict):
             (uid, json.dumps(cfg, ensure_ascii=False)),
         )
 
+def _configure_agent_runtime(uid: str):
+    import agent as am
+
+    cfg = _get_cfg(uid)
+    am.SCANNER_API = cfg["scanner_api"]
+    am.SCANNER_USER = cfg.get("scanner_user", SCANNER_USER_DEFAULT)
+    am.SCANNER_PASSWORD = cfg.get("scanner_password", SCANNER_PASSWORD_DEFAULT)
+    am.LLM_API_KEY = cfg["llm_api_key"]
+    am.LLM_BASE_URL = cfg["llm_base_url"]
+    am.LLM_MODEL = cfg["llm_model"]
+    return am
+
 def _build_agent(uid: str):
     from langchain_openai import ChatOpenAI
     from langgraph.prebuilt import create_react_agent
-    import agent as am
+    am = _configure_agent_runtime(uid)
     cfg   = _get_cfg(uid)
     proxy = cfg["proxy_url"] if cfg.get("enable_proxy") else None
     llm_timeout = httpx.Timeout(
@@ -227,16 +247,11 @@ def _build_agent(uid: str):
     )
     hc    = httpx.Client(proxy=proxy, timeout=llm_timeout) if proxy else httpx.Client(trust_env=False, timeout=llm_timeout)
     ahc   = httpx.AsyncClient(proxy=proxy, timeout=llm_timeout) if proxy else httpx.AsyncClient(trust_env=False, timeout=llm_timeout)
-    am.SCANNER_API=cfg["scanner_api"]
-    am.SCANNER_USER=cfg.get("scanner_user", SCANNER_USER_DEFAULT)
-    am.SCANNER_PASSWORD=cfg.get("scanner_password", SCANNER_PASSWORD_DEFAULT)
-    am.LLM_API_KEY=cfg["llm_api_key"]
-    am.LLM_BASE_URL=cfg["llm_base_url"]; am.LLM_MODEL=cfg["llm_model"]
     llm = ChatOpenAI(model=cfg["llm_model"],temperature=0,api_key=cfg["llm_api_key"],
         base_url=cfg["llm_base_url"],http_client=hc,http_async_client=ahc)
     tools=[am.list_organizations,am.query_org_stats,am.query_org_alive_ips,
            am.mine_org_patterns_6graph, am.mine_org_patterns_6forest, am.mine_org_patterns_entropy_ip,
-           am.predict_org_candidates_6graph, am.predict_org_candidates_6forest, am.predict_org_candidates_entropy_ip,
+           am.predict_org_candidates_6graph, am.predict_org_candidates_6forest, am.predict_org_candidates_entropy_ip, am.predict_org_candidates_6sense,
            am.predict_candidates_from_file,
            am.submit_scan,am.submit_scan_prefix,am.get_batch_status,am.get_alive_ips]
     return create_react_agent(model=llm,tools=tools,prompt=am.SYSTEM_PROMPT)
@@ -431,8 +446,68 @@ def _safe_token(s: str, default: str) -> str:
     return token or default
 
 
+def _is_file_prediction_request(raw_msg: str, attached_file_path: str) -> bool:
+    if not attached_file_path:
+        return False
+    text = (raw_msg or "").strip().lower()
+    if not text:
+        return True
+    keywords = (
+        "预测",
+        "生成",
+        "候选",
+        "predict",
+        "candidate",
+        "6sense",
+        "6graph",
+        "6forest",
+        "entropy",
+    )
+    return any(k in text for k in keywords)
+
+
+def _infer_file_prediction_algorithm(raw_msg: str) -> str:
+    text = (raw_msg or "").lower()
+    if "6sense" in text:
+        return "6sense"
+    if "6forest" in text:
+        return "6forest"
+    if "entropy/ip" in text or "entropy-ip" in text or "entropy_ip" in text or "entropy" in text:
+        return "entropy_ip"
+    if "6graph" in text:
+        return "6graph"
+    return "6graph"
+
+
+def _infer_prefix_filter(raw_msg: str) -> str:
+    text = raw_msg or ""
+    m = re.search(r"((?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:]+/\d{1,3})", text)
+    return m.group(1) if m else ""
+
+
+def _fallback_predict_from_file(uid: str, raw_msg: str, attached_file_path: str) -> tuple[str, list[str]]:
+    am = _configure_agent_runtime(uid)
+    result = am.predict_candidates_from_file.invoke(
+        {
+            "file_path": attached_file_path,
+            "algorithm": _infer_file_prediction_algorithm(raw_msg),
+            "budget": 5000,
+            "seed_limit": 50000,
+            "prefix_filter": _infer_prefix_filter(raw_msg),
+            "save_file": True,
+        }
+    )
+    return (
+        "检测到模型未实际调用预测工具，已由后端直接执行附件预测。\n\n"
+        f"{result}",
+        ["predict_candidates_from_file"],
+    )
+
+
 def _infer_algorithm_from_path(p: Path) -> str:
     name = p.name.lower()
+    if "6sense" in name:
+        return "6sense"
     if "entropy" in name:
         return "entropy_ip"
     if "6forest" in name:
@@ -583,6 +658,148 @@ def _db_load_history(uid: str) -> list[dict]:
 def _db_clear_history(uid: str):
     with _db() as conn:
         conn.execute("DELETE FROM chat_history WHERE user_id=?", (uid,))
+
+
+def _cleanup_chat_jobs() -> None:
+    now = time.time()
+    stale: list[str] = []
+    with _chat_jobs_lock:
+        for token, job in _chat_jobs.items():
+            finished_at = float(job.get("finished_at") or 0.0)
+            if finished_at and now - finished_at > CHAT_JOB_RETENTION_SEC:
+                stale.append(token)
+        for token in stale:
+            _chat_jobs.pop(token, None)
+
+
+def _find_running_chat_job(uid: str) -> str | None:
+    with _chat_jobs_lock:
+        for token, job in _chat_jobs.items():
+            if job.get("user_id") != uid:
+                continue
+            if job.get("status") in {"queued", "running"}:
+                return token
+    return None
+
+
+def _register_chat_job(uid: str, message: str, attached_file_path: str) -> tuple[str, threading.Event]:
+    _cleanup_chat_jobs()
+    token = uuid.uuid4().hex
+    done = threading.Event()
+    with _chat_jobs_lock:
+        _chat_jobs[token] = {
+            "token": token,
+            "user_id": uid,
+            "status": "queued",
+            "message": message,
+            "attached_file_path": attached_file_path,
+            "reply": "",
+            "tool_calls": [],
+            "error": "",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "done_event": done,
+        }
+    return token, done
+
+
+def _run_chat_job(uid: str, chat_msg: str, raw_msg: str, attached_file_path: str) -> dict:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    agent = _get_agent(uid)
+    with _conv_lock:
+        if uid not in _conv_hist:
+            _conv_hist[uid] = _rebuild_conv_from_db(uid)
+        hist = _conv_hist[uid]
+        hist.append(HumanMessage(content=chat_msg))
+        snap = list(hist)
+
+    resp = agent.invoke({"messages": snap})
+    reply = ""
+    tools: list[str] = []
+    for m in resp["messages"]:
+        if m.type == "ai" and m.content:
+            reply = m.content
+        if hasattr(m, "tool_calls") and m.tool_calls:
+            for tc in m.tool_calls:
+                tools.append(tc.get("name", ""))
+    tools = list(dict.fromkeys(tools))
+
+    prediction_tools = {
+        "predict_org_candidates_6graph",
+        "predict_org_candidates_6forest",
+        "predict_org_candidates_entropy_ip",
+        "predict_org_candidates_6sense",
+        "predict_candidates_from_file",
+    }
+    predicted = any(t in prediction_tools for t in tools)
+    fallback_used = False
+    if not predicted and _is_file_prediction_request(raw_msg, attached_file_path):
+        reply, tools = _fallback_predict_from_file(uid, raw_msg, attached_file_path)
+        predicted = True
+        fallback_used = True
+
+    wait_timeout = FILE_READY_TIMEOUT_SEC if predicted else 0.0
+    reply, registered_paths, discovered_paths = _organize_reply_file_links(
+        uid,
+        reply,
+        wait_timeout_sec=wait_timeout,
+    )
+
+    if predicted and registered_paths:
+        links_block = "\n".join(f"- {p}" for p in registered_paths)
+        reply = f"{reply}\n\n候选地址文件已生成，可下载：\n{links_block}"
+    elif predicted and discovered_paths and not registered_paths:
+        reply = (
+            f"{reply}\n\n"
+            f"候选文件尚未就绪（已等待 {int(FILE_READY_TIMEOUT_SEC)} 秒），"
+            "请稍后在“结果文件”中刷新查看。"
+        )
+
+    with _conv_lock:
+        if fallback_used:
+            _conv_hist[uid] = [*snap, AIMessage(content=reply)]
+        else:
+            _conv_hist[uid] = list(resp["messages"])
+
+    user_record = raw_msg or "（用户仅上传了文件）"
+    if attached_file_path:
+        user_record += f"\n[附件] {attached_file_path}"
+    _db_save_msg(uid, "human", user_record)
+    _db_save_msg(uid, "ai", reply, tools)
+    return {"reply": reply, "tool_calls": tools}
+
+
+def _start_chat_job(token: str, uid: str, chat_msg: str, raw_msg: str, attached_file_path: str) -> None:
+    def worker():
+        with _chat_jobs_lock:
+            job = _chat_jobs.get(token)
+            if not job:
+                return
+            job["status"] = "running"
+            job["started_at"] = time.time()
+            done = job["done_event"]
+        try:
+            result = _run_chat_job(uid, chat_msg, raw_msg, attached_file_path)
+            with _chat_jobs_lock:
+                job = _chat_jobs.get(token)
+                if job:
+                    job["status"] = "done"
+                    job["reply"] = result["reply"]
+                    job["tool_calls"] = result["tool_calls"]
+                    job["finished_at"] = time.time()
+        except Exception as exc:
+            with _chat_jobs_lock:
+                job = _chat_jobs.get(token)
+                if job:
+                    job["status"] = "error"
+                    job["error"] = str(exc)
+                    job["finished_at"] = time.time()
+        finally:
+            done.set()
+
+    threading.Thread(target=worker, daemon=True).start()
 
 def _rebuild_conv_from_db(uid: str) -> list:
     """从数据库重建 LangChain 消息列表，用于恢复上下文"""
@@ -825,7 +1042,6 @@ def api_chat_upload():
 @app.route("/api/chat",methods=["POST"])
 @login_required
 def api_chat():
-    from langchain_core.messages import HumanMessage
     body = request.get_json(force=True) or {}
     msg = (body.get("message") or "").strip()
     attached_file_path = (body.get("attached_file_path") or "").strip()
@@ -851,61 +1067,59 @@ def api_chat():
         chat_msg += (
             f"\n\n[用户本轮上传文件]\n"
             f"file_path: {attached_file_path}\n"
-            "若用户要做地址预测，请优先调用 predict_candidates_from_file 并使用此 file_path。"
+            "若用户要做地址预测，必须调用 predict_candidates_from_file 并使用此 file_path；"
+            "禁止在未调用工具时声称预测成功、捏造文件路径或 batch_id。"
         )
-    agent = _get_agent(uid)
-    with _conv_lock:
-        # 若内存中没有该用户的对话，从 DB 恢复
-        if uid not in _conv_hist:
-            _conv_hist[uid] = _rebuild_conv_from_db(uid)
-        hist=_conv_hist[uid]
-        hist.append(HumanMessage(content=chat_msg)); snap=list(hist)
-    try:
-        resp=agent.invoke({"messages":snap}); reply=""; tools=[]
-        for m in resp["messages"]:
-            if m.type=="ai" and m.content: reply=m.content
-            if hasattr(m,"tool_calls") and m.tool_calls:
-                for tc in m.tool_calls: tools.append(tc.get("name",""))
-        tools=list(dict.fromkeys(tools))
+    running = _find_running_chat_job(uid)
+    if running:
+        return jsonify({
+            "pending": True,
+            "job_token": running,
+            "status": "running",
+            "message": "上一条长任务仍在执行，请等待其完成。",
+        }), 202
 
-        prediction_tools = {
-            "predict_org_candidates_6graph",
-            "predict_org_candidates_6forest",
-            "predict_org_candidates_entropy_ip",
-            "predict_candidates_from_file",
-        }
-        predicted = any(t in prediction_tools for t in tools)
+    token, done = _register_chat_job(uid, msg, attached_file_path)
+    _start_chat_job(token, uid, chat_msg, msg, attached_file_path)
+    if done.wait(timeout=max(0.0, CHAT_JOB_SYNC_WAIT_SEC)):
+        with _chat_jobs_lock:
+            job = dict(_chat_jobs.get(token) or {})
+        if job.get("status") == "done":
+            return jsonify({"reply": job.get("reply", ""), "tool_calls": job.get("tool_calls", [])})
+        return jsonify({"error": job.get("error") or "任务执行失败"}), 500
 
-        wait_timeout = FILE_READY_TIMEOUT_SEC if predicted else 0.0
-        reply, registered_paths, discovered_paths = _organize_reply_file_links(
-            uid,
-            reply,
-            wait_timeout_sec=wait_timeout,
-        )
+    return jsonify({
+        "pending": True,
+        "job_token": token,
+        "status": "running",
+        "message": "任务已提交到后台继续执行，请稍候。",
+    }), 202
 
-        if predicted and registered_paths:
-            links_block = "\n".join(f"- {p}" for p in registered_paths)
-            reply = (
-                f"{reply}\n\n"
-                f"候选地址文件已生成，可下载：\n"
-                f"{links_block}"
-            )
-        elif predicted and discovered_paths and not registered_paths:
-            reply = (
-                f"{reply}\n\n"
-                f"候选文件尚未就绪（已等待 {int(FILE_READY_TIMEOUT_SEC)} 秒），"
-                "请稍后在“结果文件”中刷新查看。"
-            )
 
-        with _conv_lock: _conv_hist[uid]=list(resp["messages"])
-        # 持久化本轮问答
-        user_record = msg or "（用户仅上传了文件）"
-        if attached_file_path:
-            user_record += f"\n[附件] {attached_file_path}"
-        _db_save_msg(uid, "human", user_record)
-        _db_save_msg(uid, "ai", reply, tools)
-        return jsonify({"reply":reply,"tool_calls":tools})
-    except Exception as e: return jsonify({"error":str(e)}),500
+@app.route("/api/chat/job/<token>")
+@login_required
+def api_chat_job(token):
+    _cleanup_chat_jobs()
+    with _chat_jobs_lock:
+        job = dict(_chat_jobs.get(token) or {})
+    if not job:
+        return jsonify({"error": "无效 job token"}), 404
+    if g.user["role"] != "admin" and job.get("user_id") != g.user["user_id"]:
+        return jsonify({"error": "无权限"}), 403
+    status = job.get("status", "queued")
+    if status == "done":
+        return jsonify({
+            "status": status,
+            "reply": job.get("reply", ""),
+            "tool_calls": job.get("tool_calls", []),
+        })
+    if status == "error":
+        return jsonify({"status": status, "error": job.get("error") or "任务执行失败"}), 500
+    return jsonify({
+        "status": status,
+        "message": "任务仍在执行中。",
+        "created_at": job.get("created_at", ""),
+    }), 202
 
 @app.route("/api/chat/reset",methods=["POST"])
 @login_required
@@ -955,9 +1169,9 @@ def api_scan_upload():
         if not ips:
             return jsonify({"error":"文件中未找到有效的 IPv6 地址或 CIDR 行"}),400
         # 展开后的提交文件放临时目录，由 worker 提交后删除
-        st=tempfile.NamedTemporaryFile(mode="w",suffix=".txt",delete=False,dir=str(BASE_DIR))
-        st.write("\n".join(ips)); st.flush(); st.close()
-        sub_path=st.name; count=len(ips)
+        sub_path = str(agent_temp_path("web_scan_queue", suffix=".txt"))
+        Path(sub_path).write_text("\n".join(ips) + "\n", encoding="utf-8")
+        count=len(ips)
     except Exception as e:
         return jsonify({"error":f"文件解析失败: {e}"}),500
     token=_enqueue(uid,role,sub_path,count)

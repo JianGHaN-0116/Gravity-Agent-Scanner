@@ -22,6 +22,11 @@ use crate::{
 
 const UPLOAD_ENQUEUE_CHUNK_SIZE: usize = 500;
 
+#[derive(Debug, Deserialize, Default)]
+struct UploadBatchParams {
+    batch_name: Option<String>,
+}
+
 /// 从 Authorization: Basic <base64> 头中提取用户名和密码
 fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     let auth_str = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -249,6 +254,7 @@ async fn finalize_batch_totals(
 
 async fn upload_batch(
     auth_headers: HeaderMap,
+    Query(params): Query<UploadBatchParams>,
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Response {
@@ -287,10 +293,17 @@ async fn upload_batch(
 
     let priority = role.priority();
     let batch_id = Uuid::new_v4().to_string();
+    let batch_name = params
+        .batch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.chars().take(128).collect::<String>())
+        .unwrap_or_else(|| "Uploaded Batch".to_string());
 
     let batch = Batch {
         id: batch_id.clone(),
-        name: "Uploaded Batch".to_string(),
+        name: batch_name.clone(),
         status: BatchStatus::Running,
         total_targets: 0,
         scanned_targets: 0,
@@ -304,11 +317,12 @@ async fn upload_batch(
     }
 
     println!(
-        "📤 [Upload] {} ({}) 提交任务 batch={} priority={}",
+        "📤 [Upload] {} ({}) 提交任务 batch={} priority={} name={}",
         submitted_by,
         role.label(),
         &batch_id[..8],
-        priority
+        priority,
+        batch_name
     );
 
     println!("🔄 Start processing batch: {}", batch_id);
@@ -427,6 +441,7 @@ async fn upload_batch(
 
     Json(serde_json::json!({
         "batch_id": batch_id,
+        "batch_name": batch_name,
         "status": "processing",
         "submitted_by": submitted_by,
         "priority": priority,

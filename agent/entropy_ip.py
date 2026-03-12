@@ -5,9 +5,10 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from collections import Counter
 from pathlib import Path
+
+from runtime_paths import entropy_ip_run_dir
 
 
 class EntropyIPError(RuntimeError):
@@ -209,22 +210,34 @@ class EntropyIPMiner:
 
         used = seeds_hex[:sample_limit]
 
-        with tempfile.TemporaryDirectory(prefix="entropy_ip_", dir=str(Path("/tmp"))) as td:
-            tmp_dir = Path(td)
-            ips_path = tmp_dir / "ips_hex32.txt"
-            segments_path = tmp_dir / "segments.txt"
-            analysis_path = tmp_dir / "analysis.txt"
-            encoded_path = tmp_dir / "encoded.csv"
+        run_dir = entropy_ip_run_dir("mine")
+        ips_path = run_dir / "ips_hex32.txt"
+        segments_path = run_dir / "segments.txt"
+        analysis_path = run_dir / "analysis.txt"
+        encoded_path = run_dir / "encoded.csv"
 
-            ips_path.write_text("\n".join(used) + "\n", encoding="utf-8")
+        ips_path.write_text("\n".join(used) + "\n", encoding="utf-8")
 
-            self._run_script("a1-segments.py", [str(ips_path)], segments_path)
-            self._run_script("a2-mining.py", [str(ips_path), str(segments_path)], analysis_path)
-            self._run_script("a3-encode.py", [str(ips_path), str(analysis_path)], encoded_path)
+        self._run_script("a1-segments.py", [str(ips_path)], segments_path)
+        self._run_script("a2-mining.py", [str(ips_path), str(segments_path)], analysis_path)
+        self._run_script("a3-encode.py", [str(ips_path), str(analysis_path)], encoded_path)
 
-            segments_text = segments_path.read_text(encoding="utf-8", errors="ignore")
-            analysis_text = analysis_path.read_text(encoding="utf-8", errors="ignore")
-            encoded_text = encoded_path.read_text(encoding="utf-8", errors="ignore")
+        segments_text = segments_path.read_text(encoding="utf-8", errors="ignore")
+        analysis_text = analysis_path.read_text(encoding="utf-8", errors="ignore")
+        encoded_text = encoded_path.read_text(encoding="utf-8", errors="ignore")
+
+        (run_dir / "manifest.json").write_text(
+            "{\n"
+            f'  "kind": "entropy-ip",\n'
+            f'  "seed_count": {total_seeds},\n'
+            f'  "used_seed_count": {len(used)},\n'
+            f'  "ips_path": "{ips_path}",\n'
+            f'  "segments_path": "{segments_path}",\n'
+            f'  "analysis_path": "{analysis_path}",\n'
+            f'  "encoded_path": "{encoded_path}"\n'
+            "}\n",
+            encoding="utf-8",
+        )
 
         segments = self._parse_segments(segments_text)
         rules_all = self._parse_analysis(analysis_text)
@@ -244,4 +257,9 @@ class EntropyIPMiner:
             "segments_text": segments_text,
             "analysis_text": analysis_text,
             "encoded_text": encoded_text,
+            "work_dir": str(run_dir),
+            "ips_path": str(ips_path),
+            "segments_path": str(segments_path),
+            "analysis_path": str(analysis_path),
+            "encoded_path": str(encoded_path),
         }

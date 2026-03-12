@@ -12,6 +12,7 @@ agent.py — IPv6 Intelligence Agent (LangChain / LangGraph 架构)
   predict_org_candidates_6graph 基于 6Graph 生成候选地址
   predict_org_candidates_6forest 基于 6Forest 生成候选地址
   predict_org_candidates_entropy_ip 基于 Entropy/IP 生成候选地址
+  predict_org_candidates_6sense 基于 6Sense 生成候选地址
   predict_candidates_from_file 从本地种子文件生成候选地址
   submit_scan             将 IPv6 列表提交给 gravity-scanner 扫描
   get_batch_status        查询某批次的扫描进度
@@ -27,18 +28,21 @@ import random
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import httpx
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 
 from entropy_ip import EntropyIPError, EntropyIPMiner
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
+from runtime_paths import agent_export_path, agent_temp_path, ensure_runtime_roots
 from sixforest import SixForestError, SixForestMiner
 from sixgraph import SixGraphError, SixGraphMiner
+from sixsense import SixSenseError, SixSenseMiner
 
 # ─────────────────────────────────────────────────────────────
 # 全局配置
@@ -52,7 +56,11 @@ SCANNER_API      = "http://127.0.0.1:3000"
 SCANNER_USER     = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
 SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
 SCANNER_TIMEOUT  = 10.0
+PREDICTION_SCANNER_USER = "realtime"
+PREDICTION_SCANNER_PASSWORD = "realtime"
 LLM_HTTP_TIMEOUT_SEC = float(os.getenv("LLM_HTTP_TIMEOUT_SEC", "7200"))
+
+ensure_runtime_roots()
 
 # LLM 配置
 LLM_API_KEY  = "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"
@@ -291,7 +299,12 @@ def _scanner_api_get_text(path: str, use_auth: bool = False, timeout: float = SC
         return None
 
 
-def _submit_batch_file(file_path: str) -> tuple[str | None, str | None]:
+def _submit_batch_file(
+    file_path: str,
+    *,
+    batch_name: str | None = None,
+    auth: tuple[str, str] | None = None,
+) -> tuple[str | None, str | None]:
     """
     通过 curl 提交批次文件到 gravity-scanner。
     scanner 的 /api/batch 会校验 Basic Auth，并在失败时返回 {"error": "..."}。
@@ -300,7 +313,10 @@ def _submit_batch_file(file_path: str) -> tuple[str | None, str | None]:
     if not Path(file_path).is_file():
         return None, f"提交文件不存在: {file_path}"
 
-    user, password = _scanner_auth()
+    user, password = auth or _scanner_auth()
+    upload_url = f"{SCANNER_API}/api/batch"
+    if batch_name:
+        upload_url = f"{upload_url}?batch_name={quote(batch_name, safe='')}"
     cmd = [
         "curl", "-sS",
         "--connect-timeout", "5",
@@ -310,7 +326,7 @@ def _submit_batch_file(file_path: str) -> tuple[str | None, str | None]:
         "--retry-connrefused",
         "-H", "Accept: application/json",
         "-X", "POST",
-        f"{SCANNER_API}/api/batch",
+        upload_url,
         "-u", f"{user}:{password}",
         "-F", f"file=@{file_path}",
     ]
@@ -346,6 +362,91 @@ def _submit_batch_file(file_path: str) -> tuple[str | None, str | None]:
     if stdout:
         return None, f"Scanner 返回无法识别的响应: {stdout}"
     return None, "Scanner 未返回内容，请检查服务日志。"
+
+
+def _format_prediction_batch_name(algo_name: str) -> str:
+    safe_algo = "".join(
+        ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in algo_name
+    ).strip("_") or "predict"
+    submit_time = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"{safe_algo}_{submit_time}"
+
+
+def _auto_submit_prediction_candidates(
+    candidates: list[str],
+    algo_name: str,
+    saved_file_path: Path | None,
+) -> tuple[str | None, str | None, str]:
+    batch_name = _format_prediction_batch_name(algo_name)
+    temp_path: Path | None = None
+    submit_path = saved_file_path
+
+    if submit_path is None:
+        temp_path = _make_temp_submission_file(f"predict_{algo_name}", candidates)
+        submit_path = temp_path
+
+    try:
+        batch_id, submit_error = _submit_batch_file(
+            str(submit_path),
+            batch_name=batch_name,
+            auth=(PREDICTION_SCANNER_USER, PREDICTION_SCANNER_PASSWORD),
+        )
+        return batch_id, submit_error, batch_name
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _append_prediction_submit_result(
+    lines: list[str],
+    *,
+    batch_name: str,
+    batch_id: str | None,
+    submit_error: str | None,
+) -> None:
+    lines.extend(
+        [
+            "",
+            "自动提交扫描:",
+            f"  提交者: {PREDICTION_SCANNER_USER}",
+            f"  批次名称: {batch_name}",
+        ]
+    )
+    if batch_id:
+        lines.extend(
+            [
+                f"  batch_id: {batch_id}",
+                "  状态: 已提交到 gravity-scanner",
+                f"  可调用 get_batch_status('{batch_id}') 查询进度。",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "  状态: 提交失败",
+                f"  原因: {submit_error or '请检查 gravity-scanner 日志。'}",
+            ]
+        )
+
+
+def _safe_output_token(raw: str, default: str) -> str:
+    text = "".join(
+        ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (raw or "").strip()
+    ).strip("_")
+    return text or default
+
+
+def _export_txt(category: str, stem: str, *, prefix: str | None = None) -> Path:
+    return agent_export_path(category, stem, suffix=".txt", prefix=prefix)
+
+
+def _make_temp_submission_file(prefix: str, lines: list[str]) -> Path:
+    path = agent_temp_path(prefix, suffix=".txt")
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return path
 
 
 def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[list[str], str]:
@@ -695,7 +796,7 @@ def query_org_alive_ips(
         lines.append(f"  … 共 {total:,} 条，此处仅展示前 {DISPLAY_CAP} 条")
 
     if save_file:
-        out_path = BASE_DIR / f"alive_{matched}.txt"
+        out_path = _export_txt("alive", matched, prefix="alive")
         out_path.write_text("\n".join(all_alive))
         lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
@@ -784,10 +885,7 @@ def mine_org_patterns_6graph(
     if total > 100:
         save_file = True
     if save_file:
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
-        ).strip("_") or "org"
-        out_path = BASE_DIR / f"6graph_patterns_{safe_name}.txt"
+        out_path = _export_txt("patterns", matched, prefix="6graph")
         text_lines: list[str] = []
         for idx, row in enumerate(patterns, start=1):
             text_lines.append(
@@ -873,10 +971,7 @@ def mine_org_patterns_6forest(
     if total > 100:
         save_file = True
     if save_file:
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
-        ).strip("_") or "org"
-        out_path = BASE_DIR / f"6forest_patterns_{safe_name}.txt"
+        out_path = _export_txt("patterns", matched, prefix="6forest")
         text_lines: list[str] = []
         for idx, row in enumerate(patterns, start=1):
             text_lines.append(
@@ -978,10 +1073,7 @@ def mine_org_patterns_entropy_ip(
     if rules_total > 100:
         save_file = True
     if save_file:
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
-        ).strip("_") or "org"
-        out_path = BASE_DIR / f"entropy_ip_patterns_{safe_name}.txt"
+        out_path = _export_txt("patterns", matched, prefix="entropy_ip")
         report_lines: list[str] = [
             f"# Org: {matched}",
             "# Strategy: Entropy/IP",
@@ -1098,13 +1190,23 @@ def predict_org_candidates_6graph(
     ]
     lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
 
+    out_path: Path | None = None
     if save_file or len(candidates) > 100:
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
-        ).strip("_") or "org"
-        out_path = BASE_DIR / f"candidates_6graph_{safe_name}.txt"
+        out_path = _export_txt("candidates", matched, prefix="6graph")
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+
+    batch_id, submit_error, batch_name = _auto_submit_prediction_candidates(
+        candidates,
+        "6Graph",
+        out_path,
+    )
+    _append_prediction_submit_result(
+        lines,
+        batch_name=batch_name,
+        batch_id=batch_id,
+        submit_error=submit_error,
+    )
     return "\n".join(lines)
 
 
@@ -1181,13 +1283,23 @@ def predict_org_candidates_6forest(
     ]
     lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
 
+    out_path: Path | None = None
     if save_file or len(candidates) > 100:
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
-        ).strip("_") or "org"
-        out_path = BASE_DIR / f"candidates_6forest_{safe_name}.txt"
+        out_path = _export_txt("candidates", matched, prefix="6forest")
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+
+    batch_id, submit_error, batch_name = _auto_submit_prediction_candidates(
+        candidates,
+        "6Forest",
+        out_path,
+    )
+    _append_prediction_submit_result(
+        lines,
+        batch_name=batch_name,
+        batch_id=batch_id,
+        submit_error=submit_error,
+    )
     return "\n".join(lines)
 
 
@@ -1268,27 +1380,147 @@ def predict_org_candidates_entropy_ip(
     ]
     lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
 
+    out_path: Path | None = None
     if save_file or len(candidates) > 100:
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in matched
-        ).strip("_") or "org"
-        out_path = BASE_DIR / f"candidates_entropy_ip_{safe_name}.txt"
+        out_path = _export_txt("candidates", matched, prefix="entropy_ip")
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+
+    batch_id, submit_error, batch_name = _auto_submit_prediction_candidates(
+        candidates,
+        "EntropyIP",
+        out_path,
+    )
+    _append_prediction_submit_result(
+        lines,
+        batch_name=batch_name,
+        batch_id=batch_id,
+        submit_error=submit_error,
+    )
+    return "\n".join(lines)
+
+
+@tool
+def predict_org_candidates_6sense(
+    org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
+    budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
+    seed_limit: Annotated[int, "最多用于 6Sense 的种子地址数，默认 50000"] = 50000,
+    ppi: Annotated[int, "6Sense 每轮深度生成量，默认 100000"] = 100000,
+    per_iteration: Annotated[int, "6Sense 每次送入扫描器的生成块大小，默认 10000"] = 10000,
+    gradient_threshold: Annotated[float, "6Sense allocation_gradient_threshold，默认 0.005"] = 0.005,
+    gpus: Annotated[int, "6Sense 使用的 GPU 数量，默认 1"] = 1,
+    lower_subprocesses: Annotated[int, "6Sense Lower-64 生成子进程数，默认 4"] = 4,
+    timeout_sec: Annotated[int, "6Sense 单次运行超时秒数，默认 7200"] = 7200,
+) -> str:
+    """
+    使用官方 6Sense 全流程（生成 + scanv6 + dealias）对组织存活地址建模并输出候选 IPv6 地址。
+    """
+    if budget <= 0:
+        return "budget 必须 > 0。"
+    if seed_limit <= 1:
+        return "seed_limit 必须 > 1。"
+    if ppi <= 0:
+        return "ppi 必须 > 0。"
+    if per_iteration <= 0:
+        return "per_iteration 必须 > 0。"
+    if gradient_threshold < 0:
+        return "gradient_threshold 必须 >= 0。"
+    if gpus <= 0:
+        return "gpus 必须 > 0。"
+    if lower_subprocesses <= 0:
+        return "lower_subprocesses 必须 > 0。"
+    if timeout_sec <= 0:
+        return "timeout_sec 必须 > 0。"
+
+    orgs = _load_org_mapping()
+    matched, err = _match_org_name(org_name, orgs)
+    if err:
+        return err
+    assert matched is not None
+
+    prefix_strs = [p["prefix"] for p in orgs[matched].get("prefixes", [])]
+    seeds = _get_alive_ips_for_org(matched, prefix_strs)
+    if not seeds:
+        return f"组织 {matched} 暂无可用种子地址，无法执行 6Sense 候选生成。"
+
+    seeds = list(dict.fromkeys(seeds))
+    total_seed = len(seeds)
+    if len(seeds) > seed_limit:
+        seeds = seeds[:seed_limit]
+
+    try:
+        result = SixSenseMiner().run_generation(
+            seeds,
+            budget=budget,
+            ppi=ppi,
+            per_iteration=per_iteration,
+            gradient_threshold=gradient_threshold,
+            gpus=gpus,
+            lower_subprocesses=lower_subprocesses,
+            label=_safe_output_token(matched, "org"),
+            timeout_sec=timeout_sec,
+        )
+    except SixSenseError as exc:
+        return f"6Sense 候选生成失败: {exc}"
+    except Exception as exc:
+        return f"6Sense 候选生成失败: {exc}"
+
+    candidate_file = Path(result["candidate_file"])
+    candidates = _read_ipv6_lines_from_file(str(candidate_file))
+    if not candidates:
+        return (
+            f"6Sense 未生成到可用候选地址。\n"
+            f"组织: {matched}\n"
+            f"种子总数: {total_seed:,}\n"
+            f"参与建模种子: {len(seeds):,}\n"
+            f"工作目录: {result.get('work_dir', '?')}"
+        )
+
+    preview_cap = min(20, len(candidates))
+    lines = [
+        f"组织: {matched}",
+        "策略: 6Sense",
+        f"种子总数: {total_seed:,}",
+        f"参与建模种子: {len(seeds):,}",
+        f"候选地址数: {len(candidates):,}",
+        f"6Sense 内部去别名命中数: {int(result.get('dealiased_count', 0)):,}",
+        f"6Sense 内部别名前缀数: {int(result.get('aliased_count', 0)):,}",
+        f"工作目录: {result.get('work_dir', '?')}",
+        "",
+        f"候选地址预览（前 {preview_cap} 条）:",
+    ]
+    lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
+    lines.append(f"\n✅ 完整候选列表已保存到: {candidate_file}")
+    if result.get("dealiased_file"):
+        lines.append(f"✅ 6Sense 命中结果已保存到: {result['dealiased_file']}")
+    if result.get("aliased_file"):
+        lines.append(f"✅ 6Sense 别名结果已保存到: {result['aliased_file']}")
+
+    batch_id, submit_error, batch_name = _auto_submit_prediction_candidates(
+        candidates,
+        "6Sense",
+        candidate_file,
+    )
+    _append_prediction_submit_result(
+        lines,
+        batch_name=batch_name,
+        batch_id=batch_id,
+        submit_error=submit_error,
+    )
     return "\n".join(lines)
 
 
 @tool
 def predict_candidates_from_file(
     file_path: Annotated[str, "种子地址文件绝对路径（每行一个 IPv6）"],
-    algorithm: Annotated[str, "算法: 6graph / 6forest / entropy_ip"] = "entropy_ip",
+    algorithm: Annotated[str, "算法: 6graph / 6forest / entropy_ip / 6sense"] = "entropy_ip",
     budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
     seed_limit: Annotated[int, "最多用于建模的种子地址数，默认 50000"] = 50000,
     prefix_filter: Annotated[str, "可选：仅保留该 CIDR 前缀内地址，如 2001:da8:7005::/48"] = "",
     save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
 ) -> str:
     """
-    直接使用本地种子文件进行地址预测，并返回候选 IPv6 地址（支持 6Graph/6Forest/Entropy-IP）。
+    直接使用本地种子文件进行地址预测，并返回候选 IPv6 地址（支持 6Graph/6Forest/Entropy-IP/6Sense）。
     """
     if budget <= 0:
         return "budget 必须 > 0。"
@@ -1296,8 +1528,8 @@ def predict_candidates_from_file(
         return "seed_limit 必须 > 1。"
 
     algo = algorithm.strip().lower().replace("-", "_")
-    if algo not in {"6graph", "6forest", "entropy_ip"}:
-        return "algorithm 仅支持: 6graph / 6forest / entropy_ip。"
+    if algo not in {"6graph", "6forest", "entropy_ip", "6sense"}:
+        return "algorithm 仅支持: 6graph / 6forest / entropy_ip / 6sense。"
 
     seeds = _read_ipv6_lines_from_file(file_path)
     if len(seeds) < 2:
@@ -1333,6 +1565,29 @@ def predict_candidates_from_file(
             )
             meta = f"模式数: {len(patterns):,}"
             algo_name = "6Forest"
+        elif algo == "6sense":
+            if prefixes:
+                seeds = _filter_ips_by_prefixes(seeds, prefixes)
+                if len(seeds) < 2:
+                    return "prefix_filter 过滤后可用种子地址不足，至少需要 2 条。"
+            result = SixSenseMiner().run_generation(
+                seeds,
+                budget=budget,
+                ppi=max(100000, budget),
+                per_iteration=min(max(1000, budget), 100000),
+                gradient_threshold=0.005,
+                gpus=1,
+                lower_subprocesses=4,
+                label=_safe_output_token(Path(file_path).stem, "seed"),
+                timeout_sec=7200,
+            )
+            candidate_file = Path(result["candidate_file"])
+            candidates = _read_ipv6_lines_from_file(str(candidate_file))
+            meta = (
+                f"6Sense 内部去别名命中数: {int(result.get('dealiased_count', 0)):,}, "
+                f"别名前缀数: {int(result.get('aliased_count', 0)):,}"
+            )
+            algo_name = "6Sense"
         else:
             mined = EntropyIPMiner().mine_patterns(
                 seeds, max_patterns=100000, sample_limit=seed_limit
@@ -1369,14 +1624,30 @@ def predict_candidates_from_file(
     ]
     lines.extend(f"  {ip}" for ip in candidates[:preview_cap])
 
-    if save_file or len(candidates) > 100:
-        src = Path(file_path)
-        safe_stem = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in src.stem
-        ).strip("_") or "seed"
-        out_path = src.parent / f"candidates_{algo}_{safe_stem}.txt"
+    out_path: Path | None = None
+    if algo == "6sense":
+        out_path = candidate_file
+        lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+        if result.get("dealiased_file"):
+            lines.append(f"✅ 6Sense 命中结果已保存到: {result['dealiased_file']}")
+        if result.get("aliased_file"):
+            lines.append(f"✅ 6Sense 别名结果已保存到: {result['aliased_file']}")
+    elif save_file or len(candidates) > 100:
+        out_path = _export_txt("candidates", Path(file_path).stem, prefix=algo)
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
+
+    batch_id, submit_error, batch_name = _auto_submit_prediction_candidates(
+        candidates,
+        algo_name,
+        out_path,
+    )
+    _append_prediction_submit_result(
+        lines,
+        batch_name=batch_name,
+        batch_id=batch_id,
+        submit_error=submit_error,
+    )
     return "\n".join(lines)
 
 
@@ -1411,10 +1682,8 @@ def submit_scan(
         final_ips = _resolve_mixed_lines(raw_lines, cidr_budget, expand_notes)
         if raw_lines and all('/' in l for l in raw_lines if l.strip()):
             # 全是 CIDR，需要重新写临时文件
-            tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, dir=BASE_DIR)
-            tmp.write("\n".join(final_ips))
-            tmp.flush()
-            file_path = tmp.name
+            tmp_path = _make_temp_submission_file("submit_scan", final_ips)
+            file_path = str(tmp_path)
             use_tmp = True
         count = len(final_ips)
     else:
@@ -1424,10 +1693,8 @@ def submit_scan(
         final_ips = _resolve_mixed_lines(raw_lines, cidr_budget, expand_notes)
         if not final_ips:
             return "解析后无有效目标地址，请检查输入格式。"
-        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, dir=BASE_DIR)
-        tmp.write("\n".join(final_ips))
-        tmp.flush()
-        file_path = tmp.name
+        tmp_path = _make_temp_submission_file("submit_scan", final_ips)
+        file_path = str(tmp_path)
         count = len(final_ips)
         use_tmp = True
 
@@ -1537,10 +1804,8 @@ def submit_scan_prefix(
     if not all_ips:
         return "所有前缀展开后无有效地址，请检查输入。\n" + "\n".join(notes)
 
-    tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, dir=BASE_DIR)
-    tmp.write("\n".join(all_ips))
-    tmp.flush()
-    file_path = tmp.name
+    tmp_path = _make_temp_submission_file("submit_prefix", all_ips)
+    file_path = str(tmp_path)
 
     batch_id, submit_error = _submit_batch_file(file_path)
     try:
@@ -1616,7 +1881,7 @@ def get_alive_ips(
         msg_lines.append(f"  … 共 {total:,} 条，此处仅展示前 {DISPLAY_CAP} 条")
 
     if save_file:
-        out_path = BASE_DIR / f"alive_{batch_id[:8]}.txt"
+        out_path = _export_txt("alive", batch_id[:8], prefix="alive")
         out_path.write_text("\n".join(ips))
         msg_lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
@@ -1640,6 +1905,7 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
 - predict_org_candidates_6graph : 使用 6Graph 直接生成候选 IPv6 地址
 - predict_org_candidates_6forest: 使用 6Forest 直接生成候选 IPv6 地址
 - predict_org_candidates_entropy_ip: 使用 Entropy/IP 直接生成候选 IPv6 地址
+- predict_org_candidates_6sense: 使用官方 6Sense 全流程直接生成候选 IPv6 地址
 - predict_candidates_from_file: 对本地种子文件直接做候选地址生成
 - submit_scan          : 提交 IPv6 地址列表（支持逐行裸 IP、CIDR 网段、混合或文件路径）
 - submit_scan_prefix   : 专门用于提交一个或多个 CIDR 网段进行扫描，支持自定义采样预算
@@ -1654,14 +1920,16 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
    若用户明确要求 Entropy/IP（或 entropy-ip），则调用 mine_org_patterns_entropy_ip。
 4. 当用户要求“地址预测/生成候选地址”时，默认调用 predict_org_candidates_6graph；
    若用户明确要求 6Forest，则调用 predict_org_candidates_6forest；
-   若用户明确要求 Entropy/IP（或 entropy-ip），则调用 predict_org_candidates_entropy_ip。
+   若用户明确要求 Entropy/IP（或 entropy-ip），则调用 predict_org_candidates_entropy_ip；
+   若用户明确要求 6Sense，则调用 predict_org_candidates_6sense。
 5. 用户直接给出本地种子文件路径时，优先调用 predict_candidates_from_file。
-6. 对所有地址预测任务，最终都要返回候选地址结果，并提示候选文件保存路径。
+6. 对所有地址预测任务，生成候选地址后要自动提交到 gravity-scanner 扫描，并返回候选结果、候选文件路径（如有）以及扫描 batch_id。
 7. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
 8. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
 9. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
    工具会自动将完整列表保存到文件并返回文件路径，切勿将海量 IP 列表直接输出到对话中。
-10. 完成一项任务后，主动询问是否需要进一步操作。
+10. 禁止在未实际调用工具时声称任务成功，禁止捏造文件路径、候选结果或 batch_id。
+11. 完成一项任务后，主动询问是否需要进一步操作。
 """
 
 
@@ -1696,6 +1964,7 @@ def build_agent():
         predict_org_candidates_6graph,
         predict_org_candidates_6forest,
         predict_org_candidates_entropy_ip,
+        predict_org_candidates_6sense,
         predict_candidates_from_file,
         submit_scan,
         submit_scan_prefix,

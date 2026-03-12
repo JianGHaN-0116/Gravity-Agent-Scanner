@@ -610,6 +610,23 @@ function appendSpinner(){
   d.innerHTML='<span></span><span></span><span></span>';
   chatMsgs.appendChild(d);chatMsgs.scrollTop=chatMsgs.scrollHeight;return d;
 }
+
+async function pollChatJob(token, sp){
+  while(true){
+    await new Promise(r=>setTimeout(r, 1500));
+    const r=await fetch(`/api/chat/job/${token}`);
+    const d=await r.json();
+    if(r.status===202 && d.status && d.status!=='done') continue;
+    if(sp)sp.remove();
+    if(d.error){
+      appendBubble('ai','<span style="color:#f85149">⚠ '+mdLite(d.error)+'</span>');
+    }else{
+      appendBubble('ai',mdLite(d.reply||'（无回复）'),d.tool_calls);
+      if(document.getElementById('files-panel').classList.contains('open'))loadFiles();
+    }
+    return;
+  }
+}
 function _esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 function _inline(t){
   let s=_esc(t)
@@ -709,7 +726,14 @@ async function sendChat(){
     appendBubble('user',mdLite(userBubble));
     sp=appendSpinner();
     const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg,attached_file_path:attachedPath})});
-    const d=await r.json();if(sp)sp.remove();
+    const d=await r.json();
+    if(r.status===202 && d.pending && d.job_token){
+      clearChatAttach();
+      chatBusy=false;document.getElementById('send-btn').disabled=false;document.getElementById('chat-attach-btn').disabled=false;chatInput.focus();
+      await pollChatJob(d.job_token, sp);
+      return;
+    }
+    if(sp)sp.remove();
     if(d.error)appendBubble('ai','<span style="color:#f85149">⚠ '+mdLite(d.error)+'</span>');
     else appendBubble('ai',mdLite(d.reply||'（无回复）'),d.tool_calls);
     clearChatAttach();
