@@ -26,6 +26,8 @@ GravityAgent 解决的是第二个问题，并尽量把第一个问题做成可�
 ## 核心能力
 
 - 组织情报查询：按组织名查看 ASN、前缀、理论地址空间、历史存活地址
+- 操作系统识别：对单个 IPv6、IP 列表或扫描批次存活地址仅做 OS 指纹识别
+- 设备识别与服务探测：执行 OS 指纹识别 + 全端口服务探测，支持 Banner/TLS/HTTP/SSH 指纹识别
 - 模式挖掘：对组织或种子地址调用 `6Graph`、`6Forest`、`Entropy/IP`
 - 候选生成：基于上述算法或 `6Sense` 生成新的 IPv6 候选地址
 - 自动扫描闭环：生成结果后自动提交到 `gravity-scanner`
@@ -47,18 +49,18 @@ User / Browser / CLI
           Agent orchestration
     (tool routing + result formatting)
                  |
-     +-----------+------------+-------------+
-     |           |            |             |
-     v           v            v             v
-  6Graph      6Forest    Entropy/IP      6Sense
-     \           |            |             /
-      +----------+------------+------------+
-                             |
-                             v
-                    candidate IPv6 targets
-                             |
-                             v
-                      gravity-scanner
+     +-----------+------------+-------------+----------------+
+     |           |            |             |                |
+     v           v            v             v                v
+  6Graph      6Forest    Entropy/IP      6Sense      service_identify
+     \           |            |             /                |
+      +----------+------------+------------+                 |
+                             |                               |
+                             v                               |
+                    candidate IPv6 targets                   |
+                             |                               |
+                             v                               |
+                      gravity-scanner <----------------------+
                              |
               +--------------+---------------+
               |                              |
@@ -92,6 +94,10 @@ final/
 │   ├── sixsense_train.py          # 6Sense 训练辅助逻辑
 │   ├── org_ipv6_mapping.json      # 组织到 ASN/前缀映射
 │   └── templates/index.html       # Web 前端
+├── service_identify/
+│   ├── tool.py                    # OS 指纹识别 + 服务探测主逻辑
+│   ├── nmap_fingerprints.py       # 指纹库解析与相似度打分
+│   └── README.md                  # 子模块说明
 ├── gravity-scanner/               # Rust 扫描系统
 ├── 6Graph/                        # 6Graph 源码
 ├── 6Forest/                       # 6Forest 源码
@@ -104,7 +110,7 @@ final/
 └── download/                      # Web 下载目录
 ```
 
-## 你应该先理解的 4 个组件
+## 你应该先理解的 5 个组件
 
 ### 1. `gravity-scanner`
 
@@ -124,6 +130,7 @@ final/
 
 - 理解自然语言请求
 - 选择合适的算法工具
+- 在“仅操作系统识别”和“OS + 全端口服务探测”之间做分流
 - 生成候选地址或模式文件
 - 自动提交扫描
 - 返回文件路径和批次号
@@ -138,11 +145,24 @@ final/
 - 每用户模型配置隔离
 - 上传下载隔离
 - 长任务后台执行
+- 长任务等待文案细分（如地址生成预测、操作系统识别、全端口服务探测、定制端口服务探测）
 - 聊天历史保存
 
 它是“平台层”。
 
-### 4. `agent/sixsense.py` 等适配层
+### 4. `service_identify/`
+
+服务识别子系统，负责：
+
+- IPv6 TCP 端口发现
+- OS 指纹识别
+- HTTP/TLS/SSH/Banner 服务识别
+- 本地 `nmap-service-probes` / `nmap-os-db` 指纹库解析与匹配
+- 任务状态文件持久化
+
+它是“识别层”。
+
+### 5. `agent/sixsense.py` 等适配层
 
 这些文件把研究代码封装成统一接口，解决的问题包括：
 
@@ -321,7 +341,7 @@ Web 界面里可以按用户单独配置，保存后会自动重建该用户对�
 
 已经保留。
 
-但 `6SENSE/aliased-prefixes.txt` 没有提交到当前仓库。如果你要启用 6Sense 的 alias 过滤流程，需要自行准备该文件，并通过默认路径或 `SIXSENSE_ALIAS_PREFIX_FILE` 指向它。
+但 `6SENSE/aliased-prefixes.txt` 没有提交到当前仓库。如果你要启用 6Sense 的 alias 过滤流程，需要自行准备该文件，并通过默认路径或 `SIXSENSE_ALIAS_PREFIX_FILE` 指向它。(IPv6 Hitlist 已在github开源)
 
 ## 常见使用场景
 
@@ -365,6 +385,32 @@ Web 界面里可以按用户单独配置，保存后会自动重建该用户对�
 - 已有私有种子集
 - 需要绕过组织映射直接测试算法
 
+### 场景 4：只做操作系统识别
+
+示例：
+
+```text
+识别这批 IPv6 的操作系统
+```
+
+适合：
+
+- 只关心 OS / 设备类型
+- 不希望顺带触发全端口服务探测
+
+### 场景 5：做全端口服务探测
+
+示例：
+
+```text
+探测这两个地址的开放服务
+```
+
+适合：
+
+- 需要 OS 指纹 + 开放端口 + 应用层服务识别
+- 需要全端口扫描和详细服务画像
+
 ## 主要接口
 
 Web 常用接口包括：
@@ -383,6 +429,18 @@ Web 常用接口包括：
 - `GET /api/admin/chat_logs`
 
 完整实现可见 [agent/web_app.py](/home/mlnba4090/final/agent/web_app.py)。
+
+## 服务识别说明
+
+当前仓库里的服务识别能力由 [service_identify/README.md](/home/mlnba4090/final/service_identify/README.md) 详细说明。它有两个明确模式：
+
+- `OS-only`：仅做操作系统识别
+- `Service`：操作系统识别 + 全端口服务探测
+
+在 Agent / Web 对话层也已经同步拆分：
+
+- 用户要求“操作系统识别 / OS 指纹”时，只走 OS 识别
+- 用户要求“服务探测 / 开放端口 / banner / 设备识别”时，走 OS + 全端口服务探测
 
 ## 为什么这个仓库“技术含量高”
 
@@ -438,15 +496,16 @@ Web 常用接口包括：
 
 ## 进一步阅读
 
-- 技术报告：[docs/technical_report.md](/home/mlnba4090/final/docs/technical_report.md)
-- Agent 说明：[agent/README.md](/home/mlnba4090/final/agent/README.md)
+- 技术报告：[docs/technical_report.md](docs/technical_report.md)
+- Agent 说明：[agent/README.md](agent/README.md)
+- service_identify 说明：[service_identify/README.md](service_identify/README.md)
 
 ## 参考算法与论文
 
 - 6Forest: `An Ensemble Learning-based Approach to Target Generation for Internet-wide IPv6 Scanning`, INFOCOM 2022
 - 6Graph: `A graph-theoretic approach to address pattern mining for Internet-wide IPv6 scanning`, Computer Networks 2022
 - Entropy/IP: `Uncovering Structure in IPv6 Addresses`, IMC 2016
-- 6Sense: 6Sense: 'Internet-Wide IPv6 Scanning and its Security Applications.', USENIX Security 2024
+- 6Sense: `Internet-Wide IPv6 Scanning and its Security Applications.`, USENIX Security 2024
 
 如果你把这个仓库当成“若干论文代码的合集”，会低估它。
 

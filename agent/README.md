@@ -118,6 +118,7 @@ export SIXSENSE_TRAIN_EPOCHS=50
 
 Agent 已注册：
 
+- `identify_devices_and_services`
 - `mine_org_patterns_6graph`
 - `mine_org_patterns_6forest`
 - `mine_org_patterns_entropy_ip`

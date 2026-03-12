@@ -250,6 +250,7 @@ def _build_agent(uid: str):
     llm = ChatOpenAI(model=cfg["llm_model"],temperature=0,api_key=cfg["llm_api_key"],
         base_url=cfg["llm_base_url"],http_client=hc,http_async_client=ahc)
     tools=[am.list_organizations,am.query_org_stats,am.query_org_alive_ips,
+           am.identify_operating_systems, am.identify_devices_and_services,
            am.mine_org_patterns_6graph, am.mine_org_patterns_6forest, am.mine_org_patterns_entropy_ip,
            am.predict_org_candidates_6graph, am.predict_org_candidates_6forest, am.predict_org_candidates_entropy_ip, am.predict_org_candidates_6sense,
            am.predict_candidates_from_file,
@@ -682,10 +683,122 @@ def _find_running_chat_job(uid: str) -> str | None:
     return None
 
 
+def _infer_chat_pending_label(raw_msg: str, attached_file_path: str) -> str:
+    text = (raw_msg or "").strip().lower()
+    if _is_file_prediction_request(raw_msg, attached_file_path):
+        return "地址生成预测任务执行中"
+
+    prediction_keywords = (
+        "预测",
+        "候选",
+        "生成地址",
+        "地址生成",
+        "predict",
+        "candidate",
+        "generate",
+        "6sense",
+    )
+    if any(keyword in text for keyword in prediction_keywords):
+        return "地址生成预测任务执行中"
+
+    os_detection_keywords = (
+        "操作系统识别",
+        "识别操作系统",
+        "os 识别",
+        "os识别",
+        "os 指纹",
+        "os指纹",
+        "identify_operating_systems",
+    )
+    if any(keyword in text for keyword in os_detection_keywords):
+        return "操作系统识别任务执行中"
+
+    service_probe_keywords = (
+        "端口",
+        "服务探测",
+        "服务识别",
+        "开放服务",
+        "banner",
+        "指纹识别",
+        "设备识别",
+        "service",
+        "fingerprint",
+    )
+    if any(keyword in text for keyword in service_probe_keywords):
+        full_port_keywords = (
+            "全端口",
+            "所有端口",
+            "全量端口",
+            "扫描全部端口",
+            "-p all",
+            "all ports",
+        )
+        custom_port_keywords = (
+            "指定端口",
+            "定制端口",
+            "常见端口",
+            "少量端口",
+            "部分端口",
+        )
+        has_port_list = bool(
+            re.search(r"(?<!\d)\d{1,5}\s*(?:[,/-]\s*\d{1,5})+", text)
+            or re.search(r"\bport\b.*\d{1,5}", text)
+        )
+        if any(keyword in text for keyword in full_port_keywords):
+            return "全端口服务探测任务执行中"
+        if any(keyword in text for keyword in custom_port_keywords) or has_port_list:
+            return "定制端口服务探测任务执行中"
+        return "全端口服务探测任务执行中"
+
+    pattern_mining_keywords = (
+        "模式挖掘",
+        "挖掘模式",
+        "规律",
+        "pattern mining",
+        "mine pattern",
+    )
+    pattern_algo_keywords = ("6graph", "6forest", "entropy", "entropy/ip", "entropy-ip", "entropy_ip")
+    if any(keyword in text for keyword in pattern_mining_keywords):
+        return "模式挖掘任务执行中"
+    if any(keyword in text for keyword in pattern_algo_keywords) and not any(keyword in text for keyword in prediction_keywords):
+        return "模式挖掘任务执行中"
+
+    scan_submit_keywords = (
+        "提交扫描",
+        "开始扫描",
+        "批量扫描",
+        "scan batch",
+        "submit scan",
+        "submit_scan",
+    )
+    if any(keyword in text for keyword in scan_submit_keywords):
+        return "批次扫描提交任务执行中"
+
+    scan_status_keywords = (
+        "扫描进度",
+        "批次状态",
+        "batch status",
+        "get_batch_status",
+        "存活地址",
+        "alive ip",
+    )
+    if any(keyword in text for keyword in scan_status_keywords):
+        return "扫描结果查询任务执行中"
+    if "batch" in text and ("状态" in text or "进度" in text):
+        return "扫描结果查询任务执行中"
+    if "批次" in text and ("状态" in text or "进度" in text):
+        return "扫描结果查询任务执行中"
+    if "存活" in text and "地址" in text:
+        return "扫描结果查询任务执行中"
+
+    return "后台任务执行中"
+
+
 def _register_chat_job(uid: str, message: str, attached_file_path: str) -> tuple[str, threading.Event]:
     _cleanup_chat_jobs()
     token = uuid.uuid4().hex
     done = threading.Event()
+    pending_label = _infer_chat_pending_label(message, attached_file_path)
     with _chat_jobs_lock:
         _chat_jobs[token] = {
             "token": token,
@@ -699,6 +812,7 @@ def _register_chat_job(uid: str, message: str, attached_file_path: str) -> tuple
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "started_at": 0.0,
             "finished_at": 0.0,
+            "pending_label": pending_label,
             "done_event": done,
         }
     return token, done
@@ -1072,11 +1186,14 @@ def api_chat():
         )
     running = _find_running_chat_job(uid)
     if running:
+        with _chat_jobs_lock:
+            running_job = dict(_chat_jobs.get(running) or {})
         return jsonify({
             "pending": True,
             "job_token": running,
             "status": "running",
             "message": "上一条长任务仍在执行，请等待其完成。",
+            "pending_label": running_job.get("pending_label") or "后台任务执行中",
         }), 202
 
     token, done = _register_chat_job(uid, msg, attached_file_path)
@@ -1093,6 +1210,7 @@ def api_chat():
         "job_token": token,
         "status": "running",
         "message": "任务已提交到后台继续执行，请稍候。",
+        "pending_label": _infer_chat_pending_label(msg, attached_file_path),
     }), 202
 
 
@@ -1112,13 +1230,27 @@ def api_chat_job(token):
             "status": status,
             "reply": job.get("reply", ""),
             "tool_calls": job.get("tool_calls", []),
+            "elapsed_sec": max(
+                0.0,
+                (job.get("finished_at") or time.time()) - (job.get("started_at") or time.time()),
+            ),
+            "pending_label": job.get("pending_label") or "后台任务执行中",
         })
     if status == "error":
-        return jsonify({"status": status, "error": job.get("error") or "任务执行失败"}), 500
+        return jsonify(
+            {
+                "status": status,
+                "error": job.get("error") or "任务执行失败",
+                "elapsed_sec": max(0.0, time.time() - (job.get("started_at") or time.time())),
+                "pending_label": job.get("pending_label") or "后台任务执行中",
+            }
+        ), 500
     return jsonify({
         "status": status,
         "message": "任务仍在执行中。",
         "created_at": job.get("created_at", ""),
+        "elapsed_sec": max(0.0, time.time() - (job.get("started_at") or time.time())),
+        "pending_label": job.get("pending_label") or "后台任务执行中",
     }), 202
 
 @app.route("/api/chat/reset",methods=["POST"])

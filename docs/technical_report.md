@@ -1,30 +1,32 @@
 # GravityAgent 项目技术报告
 
-更新时间：2026-03-12
+更新时间：2026-03-13
 
 ## 1. 项目概述
 
-GravityAgent 是一个面向 `gravity-scanner` 的 IPv6 情报分析与候选地址生成平台。项目目标不是单独复现某一个论文算法，而是把多个 IPv6 地址模式挖掘/地址预测算法接入到统一的 Agent 编排层中，并进一步与扫描系统、Web 多用户平台、文件归档和批次追踪打通，形成完整闭环。
+GravityAgent 是一个面向 IPv6 扫描场景的工程化平台。它的目标不是单独复现某一篇地址生成论文，而是把研究型算法、批量扫描系统、操作系统识别、服务探测、Web 多用户入口和文件归档串成同一套可运行闭环。
 
-当前项目包含三类核心能力：
+当前项目已经形成四类核心能力：
 
 1. 面向扫描结果库的 IPv6 情报查询。
 2. 面向组织或种子文件的地址模式挖掘与候选地址生成。
-3. 面向真实扫描系统的候选地址提交、结果回收和归档展示。
+3. 面向目标 IPv6 的操作系统识别与服务探测。
+4. 面向真实扫描系统的候选地址提交、结果回收和归档展示。
 
-从工程形态上看，本项目不是一个单体程序，而是由以下几个子系统协作构成：
+从工程形态上看，本项目不是一个单体程序，而是由以下子系统协作构成：
 
 1. `gravity-scanner`：底层扫描与结果存储系统。
-2. `agent/agent.py`：命令行 Agent，负责把自然语言请求路由到工具。
-3. `agent/web_app.py`：Web 多用户平台，负责用户管理、会话、上传下载隔离和后台任务。
-4. `agent/sixgraph.py`、`agent/sixforest.py`、`agent/entropy_ip.py`、`agent/sixsense.py`：算法适配与桥接层。
-5. `6Graph/`、`6Forest/`、`entropy-ip/`、`6SENSE/`：上游算法代码或其本地副本。
+2. `service_identify/`：操作系统识别与服务探测子系统。
+3. `agent/agent.py`：命令行 Agent，负责把自然语言请求路由到工具。
+4. `agent/web_app.py`：Web 多用户平台，负责用户管理、会话、后台任务和文件归档。
+5. `agent/sixgraph.py`、`agent/sixforest.py`、`agent/entropy_ip.py`、`agent/sixsense.py`：算法适配与桥接层。
+6. `6Graph/`、`6Forest/`、`entropy-ip/`、`6SENSE/`：上游算法代码或其本地副本。
 
 ## 2. 总体架构
 
 ### 2.1 分层结构
 
-项目可以抽象成四层。
+项目当前更适合抽象成五层。
 
 #### 第一层：扫描与数据层
 
@@ -33,7 +35,17 @@ GravityAgent 是一个面向 `gravity-scanner` 的 IPv6 情报分析与候选地
 1. 主库 `master.db`：保存批次摘要、任务状态、进度等元数据。
 2. 批次结果库 `data/batch_<id>.db`：保存每个批次的主机级和服务级结果。
 
-#### 第二层：算法适配层
+#### 第二层：识别与指纹层
+
+由 `service_identify/` 提供 IPv6 TCP 端口发现、操作系统识别和服务探测能力。它的职责包括：
+
+1. 基于 `connect` 或原始 `SYN` 的端口发现。
+2. 仅做操作系统识别的 `OS-only` 模式。
+3. 操作系统识别加全端口服务探测的 `Service` 模式。
+4. 本地指纹库解析、匹配和结果打分。
+5. 任务状态持久化与可恢复执行。
+
+#### 第三层：算法适配层
 
 这一层不直接面对用户，而是把不同算法封装成统一的 Python 接口或子进程桥接：
 
@@ -44,18 +56,19 @@ GravityAgent 是一个面向 `gravity-scanner` 的 IPv6 情报分析与候选地
 
 它们负责把“上游研究代码”转换成“当前系统可以稳定调用的工程模块”。
 
-#### 第三层：Agent 编排层
+#### 第四层：Agent 编排层
 
 由 `agent/agent.py` 实现。其职责是：
 
 1. 从扫描系统获取种子地址。
-2. 根据用户意图选择算法工具。
+2. 根据用户意图选择查询、预测、OS 识别或服务探测工具。
 3. 调用算法生成模式或候选地址。
-4. 将结果保存到统一路径。
-5. 自动将候选地址提交回扫描系统。
-6. 将批次号、文件路径和结果摘要返回给用户。
+4. 调用 `service_identify` 执行 OS 识别或服务探测。
+5. 将结果保存到统一路径。
+6. 自动将候选地址提交回扫描系统。
+7. 将批次号、文件路径和结果摘要返回给用户。
 
-#### 第四层：Web 交互层
+#### 第五层：Web 交互层
 
 由 `agent/web_app.py` 实现。其职责是：
 
@@ -64,7 +77,8 @@ GravityAgent 是一个面向 `gravity-scanner` 的 IPv6 情报分析与候选地
 3. 附件上传与下载归档。
 4. 聊天历史保存。
 5. 后台聊天任务调度。
-6. 将 Agent 输出转换成 Web 可见的文件下载项。
+6. 长任务等待文案细分与进度轮询。
+7. 将 Agent 输出转换成 Web 可见的文件下载项。
 
 ### 2.2 目录结构
 
@@ -73,12 +87,15 @@ GravityAgent 是一个面向 `gravity-scanner` 的 IPv6 情报分析与候选地
 ```text
 final/
 ├── README.md
+├── docs/
+│   └── technical_report.md
 ├── master.db
 ├── data/
 │   └── batch_<id>.db
 ├── runs/
 │   ├── agent/
 │   │   ├── exports/
+│   │   ├── jobs/
 │   │   ├── tmp/
 │   │   └── entropy_ip/
 │   └── 6sense/
@@ -97,6 +114,12 @@ final/
 │   ├── sixsense_train.py
 │   ├── sixsense_bridge.py
 │   └── org_ipv6_mapping.json
+├── service_identify/
+│   ├── tool.py
+│   ├── nmap_fingerprints.py
+│   ├── nmap-service-probes
+│   ├── nmap-os-db
+│   └── README.md
 ├── gravity-scanner/
 ├── 6Graph/
 ├── 6Forest/
@@ -107,9 +130,10 @@ final/
 其中：
 
 1. `6Graph/`、`6Forest/`、`entropy-ip/`、`6SENSE/` 是上游算法代码或其固定资产。
-2. `agent/` 是本项目的核心工程化层。
-3. `runs/` 是统一运行期产物目录。
-4. `upload/` 和 `download/` 是 Web 用户隔离目录。
+2. `agent/` 是本项目的核心编排与平台层。
+3. `service_identify/` 是识别与指纹匹配层。
+4. `runs/` 是统一运行期产物目录。
+5. `upload/` 和 `download/` 是 Web 用户隔离目录。
 
 ## 3. 核心组件说明
 
@@ -153,13 +177,91 @@ final/
 
 这些表在 `gravity-scanner/src/db.rs` 中创建。当前系统查询组织存活地址时，主要读取这两张结果表中的 `org`、`ip` 等字段。
 
-### 3.2 Agent 编排层
+### 3.2 service_identify 识别子系统
 
-`agent/agent.py` 是项目的核心控制器。它基于 LangChain + LangGraph 的 ReAct agent 构建，通过工具调用完成查询、导出、挖掘和预测。
+`service_identify/` 是最近新增的重要能力层，用于补齐“目标探测”这一块此前缺失的工程能力。
 
-#### 3.2.1 LLM 与工具注册
+#### 3.2.1 目标与职责
+
+它负责三类工作：
+
+1. 发现目标 IPv6 的开放或关闭端口。
+2. 识别操作系统、设备类型和开放服务。
+3. 将扫描过程与结果持久化到 `runs/agent/jobs/service_identify/<task_id>/state.json`。
+
+#### 3.2.2 两种扫描语义
+
+当前系统显式区分两个模式：
+
+1. `OS-only`：只做操作系统识别，不做服务探测。
+2. `Service`：做操作系统识别，并默认执行全端口服务探测。
+
+这个拆分已经贯通到 CLI、Agent 和 Web：
+
+1. CLI 支持 `--scan-scope os` 与 `--scan-scope service`。
+2. Agent 中 `identify_operating_systems` 只做 OS 识别。
+3. Agent 中 `identify_devices_and_services` 做 OS 识别加全端口服务探测。
+
+#### 3.2.3 端口发现与时序策略
+
+`service_identify/tool.py` 中同时实现了多种发现策略：
+
+1. TCP `connect` 探测。
+2. 原始 IPv6 TCP `SYN` 探测。
+3. 面向全端口扫描的激进时序参数。
+4. 任务中断后的状态恢复。
+
+当前实现还加入了“全端口扫描自动使用激进策略”的逻辑，因此 `-p all` 不再沿用保守的超时和批大小配置。
+
+#### 3.2.4 服务探测与指纹库融合
+
+当前服务探测不再只依赖少量自写启发式规则，而是会解析并使用本地指纹库副本：
+
+1. `service_identify/nmap-service-probes`
+2. `service_identify/nmap-os-db`
+
+这里需要明确区分两件事：
+
+1. 我们使用的是指纹库文件和其匹配语义。
+2. 用户可见输出已经改为项目自身文案，不再直接复用 Nmap 的终端输出文本。
+
+#### 3.2.5 服务识别能力
+
+当前已经具备下列服务识别能力：
+
+1. HTTP 响应头识别。
+2. TLS 证书与协议握手识别。
+3. SSH banner 探测。
+4. 纯文本 banner 探测。
+5. 基于 `nmap-service-probes` 的 `Probe`、`match`、`softmatch`、`ports`、`sslports`、`fallback` 解析与匹配。
+
+#### 3.2.6 OS 指纹识别能力
+
+当前已经具备一版基于原始 TCP 包的 OS 指纹能力：
+
+1. 采集 `SEQ`、`OPS`、`WIN`、`ECN`、`T1-T7` 等测试字段。
+2. 解析 `nmap-os-db` 中的 `MatchPoints` 与各条指纹测试表达式。
+3. 对采集结果与指纹库做加权相似度打分。
+4. 输出 `device type` 与 `OS guess`。
+
+这里的实现方向与 `-O` 类似，但仍需说明：
+
+1. 当前是 IPv6 优先实现。
+2. 现阶段更接近“基于 `nmap-os-db` 语义的 best-effort 匹配”。
+3. 它不是对 Nmap 内部 IPv6 OS 检测模型的逐位复刻。
+
+### 3.3 Agent 编排层
+
+`agent/agent.py` 是项目的核心控制器。它基于 LangChain + LangGraph 的 ReAct agent 构建，通过工具调用完成查询、导出、挖掘、预测和识别。
+
+#### 3.3.1 LLM 与工具注册
 
 `agent.py` 中通过 `create_react_agent` 将多个 Python 函数注册成工具，再结合系统提示词让模型按意图自动选工具。
+
+当前与识别相关的核心工具包括：
+
+1. `identify_operating_systems`
+2. `identify_devices_and_services`
 
 当前预测类核心工具包括：
 
@@ -169,14 +271,16 @@ final/
 4. `predict_org_candidates_6sense`
 5. `predict_candidates_from_file`
 
-系统提示词中明确规定了：
+系统提示词中已经明确规定：
 
-1. 默认预测用 `6Graph`。
-2. 用户明确指定算法时切换到对应工具。
-3. 用户直接提供本地种子文件时优先调用 `predict_candidates_from_file`。
-4. 不允许在未真实调用工具时伪造文件路径或 batch id。
+1. 用户要求“操作系统识别 / OS 指纹 / 识别操作系统”时，调用 `identify_operating_systems`。
+2. 用户要求“设备识别 / 服务探测 / banner / 识别开放端口”时，调用 `identify_devices_and_services`。
+3. 默认预测用 `6Graph`。
+4. 用户明确指定算法时切换到对应工具。
+5. 用户直接提供本地种子文件时优先调用 `predict_candidates_from_file`。
+6. 不允许在未真实调用工具时伪造文件路径或 batch id。
 
-#### 3.2.2 基础数据访问
+#### 3.3.2 基础数据访问
 
 Agent 的数据访问主要包括两类：
 
@@ -191,7 +295,7 @@ Agent 的数据访问主要包括两类：
 
 这些函数先尝试拿到扫描结果，再结合 `org_ipv6_mapping.json` 的组织前缀过滤逻辑做二次清洗。
 
-#### 3.2.3 候选地址生成后的自动扫描
+#### 3.3.3 候选地址生成后的自动扫描
 
 预测类工具不会只停留在“生成候选文件”这一步。当前工程实现中，候选文件生成后会自动提交给 `gravity-scanner` 发起新批次扫描。
 
@@ -202,19 +306,19 @@ Agent 的数据访问主要包括两类：
 
 这意味着本系统对“地址预测”的定义不是离线研究实验，而是“生产式闭环”：生成、提交、追踪、导出全部连通。
 
-### 3.3 Web 平台
+### 3.4 Web 平台
 
 `agent/web_app.py` 是多用户版本的交互入口。它在保留 Agent 能力的前提下，增加了平台化功能。
 
-#### 3.3.1 用户与配置
+#### 3.4.1 用户与配置
 
 Web 端使用 `agent/users.db` 保存：
 
-1. 用户账户
-2. 待审批注册
-3. 每用户模型配置
-4. 扫描批次归属关系
-5. 聊天历史
+1. 用户账户。
+2. 待审批注册。
+3. 每用户模型配置。
+4. 扫描批次归属关系。
+5. 聊天历史。
 
 上传目录为：
 
@@ -228,11 +332,28 @@ Web 端使用 `agent/users.db` 保存：
 /home/mlnba4090/final/download/<uid>/
 ```
 
-#### 3.3.2 后台聊天任务
+#### 3.4.2 后台聊天任务
 
-Web 不直接同步执行长耗时的对话，而是通过后台 job 方式运行 `_run_chat_job`。这样像 6Sense 训练、候选生成、在线扫描等长任务不会阻塞 HTTP 请求线程。
+Web 不直接同步执行长耗时的对话，而是通过后台 job 方式运行 `_run_chat_job`。这样像 6Sense 训练、候选生成、在线扫描、OS 识别和全端口服务探测等长任务不会阻塞 HTTP 请求线程。
 
-#### 3.3.3 文件归档
+#### 3.4.3 等待文案细分
+
+当前 Web 端不再只显示笼统的“后台任务执行中”，而是由后端根据用户意图给出细分 `pending_label`，前端轮询时同时展示“已等待 xx 秒”。
+
+当前已覆盖的主要文案包括：
+
+1. `地址生成预测任务执行中`
+2. `操作系统识别任务执行中`
+3. `全端口服务探测任务执行中`
+4. `定制端口服务探测任务执行中`
+5. `模式挖掘任务执行中`
+6. `批次扫描提交任务执行中`
+7. `扫描结果查询任务执行中`
+8. `后台任务执行中`
+
+这项改造直接解决了长任务对话看起来“像卡住了”的问题。
+
+#### 3.4.4 文件归档
 
 当 Agent 回复中包含绝对路径时，Web 会尝试：
 
@@ -246,9 +367,7 @@ Web 不直接同步执行长耗时的对话，而是通过后台 job 方式运�
 未归档文件(<文件名>)
 ```
 
-这套机制是之前排查“模型口头说生成了文件，但实际上没有 tool call”的关键入口。
-
-#### 3.3.4 防止假工具调用
+#### 3.4.5 防止假工具调用
 
 当前 Web 端已经加入了后端兜底逻辑：
 
@@ -265,10 +384,11 @@ Web 不直接同步执行长耗时的对话，而是通过后台 job 方式运�
 当前关键路径包括：
 
 1. `runs/agent/exports/`：用户可复用的导出文件。
-2. `runs/agent/tmp/`：提交到 scanner 前的临时目标文件。
-3. `runs/agent/entropy_ip/mine/<ts>/`：Entropy/IP 的中间产物。
-4. `runs/6sense/train/<label>/<ts>/`：6Sense 训练工作目录。
-5. `runs/6sense/generation/<label>/<ts>/`：6Sense 生成工作目录。
+2. `runs/agent/jobs/`：后台任务和 `service_identify` 状态目录。
+3. `runs/agent/tmp/`：提交到 scanner 前的临时目标文件。
+4. `runs/agent/entropy_ip/mine/<ts>/`：Entropy/IP 的中间产物。
+5. `runs/6sense/train/<label>/<ts>/`：6Sense 训练工作目录。
+6. `runs/6sense/generation/<label>/<ts>/`：6Sense 生成工作目录。
 
 这一设计避免了把所有算法中间文件直接散落在仓库根目录。
 
@@ -310,10 +430,7 @@ Entropy/IP 的上游代码本质上是一套串行脚本流程，不适合直接
 当前项目的处理方式是：
 
 1. 在 `agent/vendor/entropy-ip-py3` 内维护 Python3 可运行版本。
-2. 通过 `EntropyIpMiner` 以子进程调用三个步骤：
-   1. `a1-segments.py`
-   2. `a2-mining.py`
-   3. `a3-encode.py`
+2. 通过 `EntropyIpMiner` 以子进程调用三个步骤。
 3. 将输出回读并解析成统一结果。
 4. 为每次运行写出 `manifest.json`。
 
@@ -389,8 +506,6 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 5. 输出最终 `all_ips.hdf5`。
 6. 清理同目录下其他 checkpoint 文件，只保留最后一版。
 
-你之前提出“checkpoint 目录下只保留每次训练的最后一版”，当前实现已经在这里落地。
-
 #### 5.4.5 生成桥接
 
 `agent/sixsense_bridge.py` 负责：
@@ -427,52 +542,44 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 
 这属于对上游研究代码的稳定性修正。
 
-## 6. 预测请求的完整时序
+## 6. 识别请求的完整时序
 
-下面以“用户上传一个种子文件，要求基于 6Sense 生成地址”为例说明。
+下面以“用户要求对一批 IPv6 做操作系统识别或全端口服务探测”为例说明。
 
 ### 6.1 Web 接收请求
 
-1. 用户通过 Web 上传文件。
-2. 文件被保存到 `upload/<uid>/`。
-3. 原始聊天消息和附件路径进入 `_run_chat_job`。
+1. 用户通过 Web 发起聊天请求。
+2. 请求被保存为后台 job。
+3. 后端根据消息内容推断 `pending_label`。
+4. 前端进入轮询状态，显示“任务执行中，已等待 xx 秒”。
 
 ### 6.2 Agent 判定工具
 
-1. 正常情况下，LLM 应根据系统提示词选择 `predict_candidates_from_file`。
-2. 如果用户明确说“用 6sense”，则该工具内部会按 `algorithm="6sense"` 分支执行。
+1. 如果用户明确要求“操作系统识别 / OS 指纹”，则选择 `identify_operating_systems`。
+2. 如果用户要求“服务探测 / 识别开放服务 / 开放端口 / banner”，则选择 `identify_devices_and_services`。
+3. 第二类请求默认是“OS 识别 + 全端口服务探测”。
 
-### 6.3 Web 防幻觉兜底
+### 6.3 service_identify 执行
 
-如果 LLM 没有发出 tool call，但请求明显是“带附件的预测请求”，则：
+1. 解析目标集合与端口集合。
+2. 根据模式决定只做 OS 识别，还是做 OS 加服务探测。
+3. 根据端口规模选择普通或激进时序参数。
+4. 执行端口发现。
+5. 对开放端口做 banner、TLS、HTTP、SSH 或指纹库匹配。
+6. 对 open/closed 端口采集 OS 指纹特征并打分。
+7. 将中间状态和结果落盘到 `state.json`。
 
-1. Web 后端直接分析文本中提到的算法。
-2. 自动调用 `predict_candidates_from_file`。
-3. 把真实工具执行结果作为最终回复。
+### 6.4 Agent 汇总结果
 
-### 6.4 6Sense 执行
+1. 整理 `device type`、`OS guess`、开放端口和服务信息。
+2. 输出文本摘要。
+3. 输出归档 JSON 文件路径。
 
-1. 读取种子文件。
-2. 规范化种子集。
-3. 计算 seed-set hash。
-4. 检查对应 checkpoint 是否存在。
-5. 若不存在则训练。
-6. 调用生成桥接层。
-7. 产出候选、去别名和别名结果。
+### 6.5 Web 归档与返回
 
-### 6.5 自动提交扫描
-
-1. Agent 把候选地址写入临时文件。
-2. 调用 scanner API 上传批次。
-3. 返回新的 batch id。
-4. 在回复文本中附带提交信息。
-
-### 6.6 Web 归档
-
-1. Web 从回复中提取文件路径。
-2. 等待文件存在。
-3. 复制到 `download/<uid>/`。
-4. 将原始路径重写为下载目录可见文件。
+1. Web 等待结果文件出现。
+2. 复制到 `download/<uid>/`。
+3. 在聊天回复中替换为用户可访问的下载项。
 
 ## 7. 与原本仓库代码的差异
 
@@ -510,7 +617,7 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 
 这是差异最大的一部分。当前项目相对上游新增或修改了：
 
-1. 自动化的 `pfx2as` rounding 处理。
+1. 自动化的 `pfx2as` 处理。
 2. 训练和生成的桥接脚本。
 3. 可被 Agent 调用的总控包装器。
 4. 按种子集哈希的 checkpoint 管理。
@@ -519,18 +626,18 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 7. 生成过程除零异常修复。
 8. 与在线扫描系统的自动联动。
 
-换句话说，上游 6Sense 在当前项目中已经从“实验代码”变成“可被生产式 Agent 调度的模块”。
-
 ### 7.5 相对一个纯 Agent 项目
 
 如果把对比对象理解成“只有 LLM agent、没有算法桥接和 scanner 闭环的普通对话系统”，那么当前仓库额外提供了：
 
 1. 扫描数据本地直连。
 2. 多算法统一接入。
-3. 候选地址自动提交扫描。
-4. 多用户 Web 平台。
-5. 文件隔离和归档。
-6. 假 tool call 防护。
+3. 操作系统识别与服务探测子系统。
+4. 候选地址自动提交扫描。
+5. 多用户 Web 平台。
+6. 文件隔离和归档。
+7. 假 tool call 防护。
+8. 长任务等待文案细分与耗时展示。
 
 ## 8. 当前系统的工程优势
 
@@ -542,6 +649,7 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 2. 调算法挖掘或生成。
 3. 自动提交扫描。
 4. 再从新批次中回收结果。
+5. 对指定目标补做 OS 识别和服务探测。
 
 这比“单次离线预测脚本”更适合持续运营。
 
@@ -549,13 +657,20 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 
 `runs/`、`upload/`、`download/` 三类路径分离清晰，便于追踪某次运行的输入、模型、日志和输出。
 
-### 8.3 6Sense 已具备可复用训练机制
+### 8.3 识别能力已形成独立模块
 
-按种子集哈希命名 checkpoint 后，模型复用边界更合理，也避免了不同种子集互相污染。
+`service_identify/` 现在已经是一个独立子系统，而不是散落在 Agent 内部的若干探针函数。它有：
+
+1. 独立 CLI。
+2. 独立状态目录。
+3. 本地指纹库解析器。
+4. 与 Agent/Web 一致的模式语义。
+
+这使得识别能力可以单独演进、测试和复用。
 
 ### 8.4 Web 侧风险收敛
 
-后端 fallback 已经把“模型没调工具却声称成功”的主要风险收敛掉。
+后端 fallback 已经把“模型没调工具却声称成功”的主要风险收敛掉。长任务等待文案和已等待秒数也降低了用户对“页面卡住”的误判。
 
 ## 9. 当前已知限制与风险
 
@@ -575,24 +690,36 @@ lstm_sid_allocation_base_100_seedset_<seed_hash>_
 
 Agent 的按组织取种子逻辑依赖 `scan_results` 和 `service_observations` 中的 `org` 字段质量，因此需要借助前缀映射做二次过滤，说明原始标签并不总是完全可靠。
 
+### 9.5 OS 识别仍是 best-effort
+
+当前 OS 识别已经具备原始包特征采集和与 `nmap-os-db` 的加权匹配，但对 IPv6 的复杂场景仍属于 best-effort 工程实现。它已经足够用于工程推断，但不能宣称与 Nmap 内部 IPv6 OS 检测器完全等价。
+
 ## 10. 建议的后续文档化方向
 
 如果继续完善项目文档，下一步建议补齐以下内容：
 
 1. 一张系统架构图。
 2. 一张“附件预测请求”的时序图。
-3. 一张 `gravity-scanner` 数据模型关系图。
-4. 一份 6Sense 训练/生成目录样例。
-5. 一份按功能维度整理的配置项手册。
-6. 一份基于具体 git 提交的代码变更报告。
+3. 一张“OS-only 与 Service 模式”的流程图。
+4. 一张 `gravity-scanner` 数据模型关系图。
+5. 一份 `service_identify` 指纹匹配样例。
+6. 一份按功能维度整理的配置项手册。
+7. 一份基于具体 git 提交的代码变更报告。
 
 ## 11. 结论
 
 GravityAgent 当前已经不是“几个算法仓库的简单拼接”，而是一个围绕 IPv6 情报分析构建的工程化平台。其核心价值不在于重新发明算法，而在于：
 
 1. 把 6Graph、6Forest、Entropy/IP、6Sense 统一封装为 Agent 可调用能力。
-2. 把候选地址生成和真实扫描系统联动起来。
-3. 把研究代码改造成可运行、可复用、可排障的工程系统。
-4. 在 Web 层补齐用户管理、文件归档和防幻觉保护。
+2. 把操作系统识别和服务探测建设成独立可复用的识别子系统。
+3. 把候选地址生成和真实扫描系统联动起来。
+4. 把研究代码改造成可运行、可复用、可排障的工程系统。
+5. 在 Web 层补齐用户管理、文件归档、后台任务和等待状态可视化。
 
-从当前实现看，最重的工程改造集中在 6Sense 接入和 Web 防假调用处理，这两部分也是系统从“演示级”走向“可持续使用”的关键。
+从当前实现看，最重的工程改造集中在三部分：
+
+1. 6Sense 接入与 checkpoint 管理。
+2. `service_identify` 的指纹库解析与原始包识别能力。
+3. Web 侧的防假调用、后台任务与等待状态细分。
+
+这三部分共同决定了系统已经从“演示级论文代码集合”演进成“可持续运行的工程平台”。

@@ -6,6 +6,7 @@ agent.py — IPv6 Intelligence Agent (LangChain / LangGraph 架构)
 工具集:
   list_organizations      列出所有已知组织
   query_org_stats         查询指定组织的地址空间与扫描存活数
+  identify_devices_and_services 对目标 IPv6 做设备识别与服务探测
   mine_org_patterns_6graph  基于 6Graph 对组织存活地址做模式挖掘
   mine_org_patterns_6forest 基于 6Forest 对组织存活地址做模式挖掘
   mine_org_patterns_entropy_ip 基于 Entropy/IP 对组织存活地址做模式挖掘
@@ -34,12 +35,20 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
 
+AGENT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = AGENT_DIR.parent
+for _path in (AGENT_DIR, REPO_ROOT):
+    _path_str = str(_path)
+    if _path_str not in sys.path:
+        sys.path.insert(0, _path_str)
+
 from entropy_ip import EntropyIPError, EntropyIPMiner
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 from runtime_paths import agent_export_path, agent_temp_path, ensure_runtime_roots
+from service_identify import ServiceIdentifyError, ServiceIdentifier
 from sixforest import SixForestError, SixForestMiner
 from sixgraph import SixGraphError, SixGraphMiner
 from sixsense import SixSenseError, SixSenseMiner
@@ -48,10 +57,10 @@ from sixsense import SixSenseError, SixSenseMiner
 # 全局配置
 # ─────────────────────────────────────────────────────────────
 
-BASE_DIR         = Path("/home/mlnba4090/final")
+BASE_DIR         = REPO_ROOT
 MASTER_DB        = BASE_DIR / "master.db"
 BATCH_DB_DIR     = BASE_DIR / "data"
-ORG_MAPPING_FILE = Path(__file__).parent / "org_ipv6_mapping.json"
+ORG_MAPPING_FILE = AGENT_DIR / "org_ipv6_mapping.json"
 SCANNER_API      = "http://127.0.0.1:3000"
 SCANNER_USER     = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
 SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
@@ -447,6 +456,10 @@ def _make_temp_submission_file(prefix: str, lines: list[str]) -> Path:
     path = agent_temp_path(prefix, suffix=".txt")
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return path
+
+
+def _export_json(category: str, stem: str, *, prefix: str | None = None) -> Path:
+    return agent_export_path(category, stem, suffix=".json", prefix=prefix)
 
 
 def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[list[str], str]:
@@ -1765,6 +1778,356 @@ def _read_ipv6_lines_from_file(file_path: str) -> list[str]:
     return out
 
 
+def _parse_probe_targets(targets: str) -> tuple[list[str], str]:
+    raw = (targets or "").strip()
+    if not raw:
+        return [], "empty"
+
+    if raw.startswith("文件:"):
+        file_path = raw[3:].strip()
+        return _read_ipv6_lines_from_file(file_path), f"file:{file_path}"
+
+    lower = raw.lower()
+    if lower.startswith("batch:") or raw.startswith("批次:"):
+        batch_id = raw.split(":", 1)[1].strip()
+        return _get_alive_ips_in_batch(batch_id), f"batch:{batch_id}"
+
+    chunks: list[str] = []
+    for line in raw.replace(",", "\n").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        chunks.extend(part.strip() for part in line.split() if part.strip())
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for chunk in chunks:
+        ip = _canonical_ipv6(chunk)
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        out.append(ip)
+    return out, "inline"
+
+
+def _probe_target_label(source: str, targets: list[str]) -> str:
+    if source.startswith("batch:"):
+        return source.split(":", 1)[1] or "batch"
+    if source.startswith("file:"):
+        return Path(source.split(":", 1)[1]).stem or "file"
+    if targets:
+        return targets[0].replace(":", "_")
+    return "probe"
+
+
+def _render_os_identification_summary(
+    result: dict,
+    *,
+    title: str,
+    source: str,
+    total_targets: int,
+    actual_targets: int,
+    timing_profile: str,
+    truncated: bool,
+) -> str:
+    lines = [
+        title,
+        f"目标来源: {source}",
+        f"task_id: {result.get('task_id', '')}",
+        f"状态文件: {result.get('state_file', '')}",
+        f"目标总数: {total_targets:,}",
+        f"实际探测目标数: {actual_targets:,}",
+        f"时序策略: {timing_profile}",
+    ]
+    started_at = result.get("started_at") or ""
+    completed_at = result.get("completed_at") or ""
+    if started_at and completed_at:
+        try:
+            started_ts = datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%S")
+            completed_ts = datetime.strptime(completed_at, "%Y-%m-%dT%H:%M:%S")
+            lines.append(f"总耗时: {max(0.0, (completed_ts - started_ts).total_seconds()):.2f} 秒")
+        except Exception:
+            pass
+    if truncated:
+        lines.append(f"说明: 仅探测前 {actual_targets:,} 个目标；其余目标已截断。")
+
+    identified = 0
+    for row in result.get("results", []):
+        ip = row.get("ip") or "<unknown>"
+        discovery = row.get("discovery") or {}
+        os_profile = row.get("os_profile") or {}
+        counts = discovery.get("counts") or {}
+        lines.append(f"\n{ip}")
+        lines.append(
+            f"  发现统计: open={counts.get('open', 0)}, closed={counts.get('closed', 0)}, "
+            f"filtered={counts.get('filtered', 0)}, timeout={counts.get('timeout', 0)}, error={counts.get('error', 0)}"
+        )
+        if row.get("error"):
+            lines.append(f"  识别失败: {row['error']}")
+            continue
+        if os_profile.get("name"):
+            identified += 1
+            lines.append(
+                f"  OS 指纹: {os_profile['name']} "
+                f"(accuracy={float(os_profile.get('accuracy') or 0.0):.2f})"
+            )
+            if os_profile.get("device_type"):
+                lines.append(f"  OS 设备类型: {os_profile['device_type']}")
+            if os_profile.get("vendor"):
+                lines.append(f"  厂商: {os_profile['vendor']}")
+        else:
+            lines.append("  未识别出可信的操作系统指纹")
+    lines.insert(6, f"识别出 OS 的目标数: {identified:,} / {actual_targets:,}")
+    return "\n".join(lines)
+
+
+@tool
+def identify_operating_systems(
+    targets: Annotated[
+        str,
+        "目标输入：支持单个/多行 IPv6，或 'batch:<id>'，或 '文件:<绝对路径>'",
+    ],
+    ports: Annotated[
+        str,
+        "用于发现 open/closed 端口的端口集，支持 os-default、all、逗号与范围；默认 os-default",
+    ] = "os-default",
+    max_targets: Annotated[int, "本次最多探测多少个目标，默认 20"] = 20,
+    connect_timeout: Annotated[float, "TCP 连接超时秒数，默认 2.5"] = 2.5,
+    read_timeout: Annotated[float, "读取响应超时秒数，默认 3.0"] = 3.0,
+    resume_task_id: Annotated[str, "可选：传入已有 task_id 以断点续扫"] = "",
+    resume: Annotated[bool, "是否允许从已有任务状态文件恢复，默认 True"] = True,
+    save_file: Annotated[bool, "是否将完整识别结果保存为 JSON 文件"] = True,
+) -> str:
+    """仅执行操作系统识别，不做服务探测。"""
+    if max_targets <= 0:
+        return "max_targets 必须 > 0。"
+    if connect_timeout <= 0 or read_timeout <= 0:
+        return "connect_timeout 和 read_timeout 必须 > 0。"
+
+    probe_targets, source = _parse_probe_targets(targets)
+    if not probe_targets:
+        return "未解析到可探测的 IPv6 目标。支持直接传 IP、多行列表、batch:<id> 或 文件:<绝对路径>。"
+
+    total_targets = len(probe_targets)
+    truncated = False
+    if len(probe_targets) > max_targets:
+        probe_targets = probe_targets[:max_targets]
+        truncated = True
+
+    try:
+        probe_ports = ServiceIdentifier.parse_ports(ports)
+        timing = ServiceIdentifier.timing_config("auto", probe_ports)
+        result = ServiceIdentifier(
+            discovery_timeout=timing["discovery_timeout"],
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            tls_timeout=timing["tls_timeout"],
+            discovery_concurrency=timing["discovery_concurrency"],
+            discovery_retries=timing["discovery_retries"],
+            discovery_batch_size=timing["discovery_batch_size"],
+            discovery_batch_jitter_ms=timing["discovery_batch_jitter_ms"],
+            inter_port_delay_ms=timing["inter_port_delay_ms"],
+        ).identify_targets(
+            probe_targets,
+            ports=probe_ports,
+            max_workers=min(8, len(probe_targets)),
+            task_id=resume_task_id.strip() or None,
+            resume=resume,
+            service_detection=False,
+            os_detection=True,
+        )
+    except ServiceIdentifyError as exc:
+        return f"操作系统识别失败: {exc}"
+    except Exception as exc:
+        return f"操作系统识别失败: {exc}"
+
+    lines = _render_os_identification_summary(
+        result,
+        title="操作系统识别结果:",
+        source=source,
+        total_targets=total_targets,
+        actual_targets=len(probe_targets),
+        timing_profile=timing.get("timing_profile", "normal"),
+        truncated=truncated,
+    )
+    if save_file or total_targets > 5:
+        out_path = _export_json(
+            "service_identify",
+            _probe_target_label(source, probe_targets),
+            prefix="os_probe",
+        )
+        out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        lines += f"\n\n✅ 完整识别结果已保存到: {out_path}"
+    return lines
+
+
+@tool
+def identify_devices_and_services(
+    targets: Annotated[
+        str,
+        "目标输入：支持单个/多行 IPv6，或 'batch:<id>'，或 '文件:<绝对路径>'",
+    ],
+    ports: Annotated[
+        str,
+        "要探测的 TCP 端口，支持 all、逗号与范围，如 all 或 22,80,443,8080-8082；默认 all",
+    ] = "all",
+    max_targets: Annotated[int, "本次最多探测多少个目标，默认 20"] = 20,
+    connect_timeout: Annotated[float, "TCP 连接超时秒数，默认 2.5"] = 2.5,
+    read_timeout: Annotated[float, "读取 banner/响应超时秒数，默认 3.0"] = 3.0,
+    resume_task_id: Annotated[str, "可选：传入已有 task_id 以断点续扫"] = "",
+    resume: Annotated[bool, "是否允许从已有任务状态文件恢复，默认 True"] = True,
+    save_file: Annotated[bool, "是否将完整探测结果保存为 JSON 文件"] = True,
+) -> str:
+    """
+    对 IPv6 目标执行设备识别与服务探测。
+    支持直接传 IP、多行目标、某个扫描批次的存活 IP，执行操作系统识别 + 全端口服务探测，
+    输出开放端口、服务指纹、Banner/TLS/HTTP 信息和设备类型推断。
+    """
+    if max_targets <= 0:
+        return "max_targets 必须 > 0。"
+    if connect_timeout <= 0 or read_timeout <= 0:
+        return "connect_timeout 和 read_timeout 必须 > 0。"
+
+    probe_targets, source = _parse_probe_targets(targets)
+    if not probe_targets:
+        return "未解析到可探测的 IPv6 目标。支持直接传 IP、多行列表、batch:<id> 或 文件:<绝对路径>。"
+
+    total_targets = len(probe_targets)
+    truncated = False
+    if len(probe_targets) > max_targets:
+        probe_targets = probe_targets[:max_targets]
+        truncated = True
+
+    try:
+        probe_ports = ServiceIdentifier.parse_ports(ports)
+        timing = ServiceIdentifier.timing_config("auto", probe_ports)
+        result = ServiceIdentifier(
+            discovery_timeout=timing["discovery_timeout"],
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            tls_timeout=timing["tls_timeout"],
+            discovery_concurrency=timing["discovery_concurrency"],
+            discovery_retries=timing["discovery_retries"],
+            discovery_batch_size=timing["discovery_batch_size"],
+            discovery_batch_jitter_ms=timing["discovery_batch_jitter_ms"],
+            inter_port_delay_ms=timing["inter_port_delay_ms"],
+        ).identify_targets(
+            probe_targets,
+            ports=probe_ports,
+            max_workers=min(8, len(probe_targets)),
+            task_id=resume_task_id.strip() or None,
+            resume=resume,
+        )
+    except ServiceIdentifyError as exc:
+        return f"服务探测失败: {exc}"
+    except Exception as exc:
+        return f"服务探测失败: {exc}"
+
+    host_with_hits = 0
+    all_hits = 0
+    lines = [
+        "设备识别与服务探测结果:",
+        f"目标来源: {source}",
+        f"task_id: {result.get('task_id', '')}",
+        f"状态文件: {result.get('state_file', '')}",
+        f"目标总数: {total_targets:,}",
+        f"实际探测目标数: {len(probe_targets):,}",
+        f"发现服务的目标数: 0 / {len(probe_targets):,}",
+        f"总服务命中数: 0",
+        f"端口策略: {result.get('port_strategy', 'unknown')} "
+        f"(count={result.get('port_count', 0):,}, stride={result.get('port_order_stride', 0)})",
+        f"时序策略: {timing.get('timing_profile', 'normal')}",
+        f"端口发现: asyncio 并发={result.get('discovery_concurrency', 0)} "
+        f"batch={result.get('discovery_batch_size', 0)} retries={result.get('discovery_retries', 0)}",
+        f"端口序列预览: {result.get('ports_preview', '')}",
+        f"发现阶段弱抖动: {result.get('discovery_batch_jitter_ms', [0, 0])[0]}-"
+        f"{result.get('discovery_batch_jitter_ms', [0, 0])[1]} ms / batch",
+        f"同一 IP 端口间隔: {result.get('inter_port_delay_ms', [0, 0])[0]}-"
+        f"{result.get('inter_port_delay_ms', [0, 0])[1]} ms 随机抖动",
+    ]
+    started_at = result.get("started_at") or ""
+    completed_at = result.get("completed_at") or ""
+    if started_at and completed_at:
+        try:
+            started_ts = datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%S")
+            completed_ts = datetime.strptime(completed_at, "%Y-%m-%dT%H:%M:%S")
+            elapsed = max(0.0, (completed_ts - started_ts).total_seconds())
+            lines.append(f"总耗时: {elapsed:.2f} 秒")
+        except Exception:
+            pass
+    if truncated:
+        lines.append(f"说明: 仅探测前 {len(probe_targets):,} 个目标；其余目标已截断。")
+
+    for row in result["results"]:
+        ip = row["ip"]
+        services = row.get("services", [])
+        if row.get("error"):
+            lines.append(f"\n{ip}\n  探测失败: {row['error']}")
+            continue
+        discovery = row.get("discovery") or {}
+        if not services:
+            counts = discovery.get("counts") or {}
+            lines.append(
+                f"\n{ip}\n  未发现可深探测服务 "
+                f"(open={counts.get('open', 0)}, closed={counts.get('closed', 0)}, "
+                f"filtered={counts.get('filtered', 0)}, timeout={counts.get('timeout', 0)}, error={counts.get('error', 0)})"
+            )
+            continue
+
+        host_with_hits += 1
+        all_hits += len(services)
+        profile = row.get("device_profile")
+        os_profile = row.get("os_profile") or {}
+        lines.append(f"\n{ip}")
+        counts = discovery.get("counts") or {}
+        lines.append(
+            f"  发现统计: open={counts.get('open', 0)}, closed={counts.get('closed', 0)}, "
+            f"filtered={counts.get('filtered', 0)}, timeout={counts.get('timeout', 0)}, error={counts.get('error', 0)}"
+        )
+        if os_profile.get("name"):
+            lines.append(
+                f"  OS 指纹: {os_profile['name']} "
+                f"(accuracy={float(os_profile.get('accuracy') or 0.0):.2f})"
+            )
+            if os_profile.get("device_type"):
+                lines.append(f"  OS 设备类型: {os_profile['device_type']}")
+        if profile:
+            vendor = profile.get("vendor") or "未知厂商"
+            device_type = profile.get("device_type") or "未知类型"
+            product = f" / {profile['product']}" if profile.get("product") else ""
+            lines.append(
+                f"  设备推断: {vendor} {device_type}{product} "
+                f"(confidence={profile.get('confidence', 0):.2f})"
+            )
+            if profile.get("evidence"):
+                lines.append(f"  证据: {', '.join(profile['evidence'][:8])}")
+        svc_counts = row.get("service_status_counts") or {}
+        if svc_counts:
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(svc_counts.items()))
+            lines.append(f"  协议识别状态: {summary}")
+        for svc in services[:8]:
+            lines.append(f"  - {svc['port']}/tcp {svc['service']} [{svc.get('status', 'unknown')}]: {svc['summary']}")
+        if len(services) > 8:
+            lines.append(f"  - ... 共 {len(services)} 个开放端口命中，此处仅展示前 8 个")
+
+    lines[6] = f"发现服务的目标数: {host_with_hits:,} / {len(probe_targets):,}"
+    lines[7] = f"总服务命中数: {all_hits:,}"
+
+    if save_file or total_targets > 5 or all_hits > 10:
+        out_path = _export_json(
+            "service_identify",
+            _probe_target_label(source, probe_targets),
+            prefix="service_probe",
+        )
+        out_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        lines.append(f"\n✅ 完整探测结果已保存到: {out_path}")
+
+    return "\n".join(lines)
+
+
 @tool
 def submit_scan_prefix(
     prefixes: Annotated[
@@ -1899,6 +2262,8 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
 - list_organizations   : 列出所有可查询的组织
 - query_org_stats      : 查询某组织的 IPv6 地址空间大小与已扫描存活地址数（含前 20 条示例）
 - query_org_alive_ips  : 从 scanner 数据库直接获取某组织的完整存活地址列表，可保存到文件
+- identify_operating_systems : 对单个 IP、IP 列表或批次存活 IP 仅做操作系统识别，支持断点续扫
+- identify_devices_and_services : 对单个 IP、IP 列表或批次存活 IP 做操作系统识别 + 全端口服务探测，支持断点续扫
 - mine_org_patterns_6graph : 使用 6Graph 对组织存活地址做模式挖掘
 - mine_org_patterns_6forest: 使用 6Forest 对组织存活地址做模式挖掘
 - mine_org_patterns_entropy_ip: 使用 Entropy/IP 对组织存活地址做模式挖掘
@@ -1923,13 +2288,15 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
    若用户明确要求 Entropy/IP（或 entropy-ip），则调用 predict_org_candidates_entropy_ip；
    若用户明确要求 6Sense，则调用 predict_org_candidates_6sense。
 5. 用户直接给出本地种子文件路径时，优先调用 predict_candidates_from_file。
-6. 对所有地址预测任务，生成候选地址后要自动提交到 gravity-scanner 扫描，并返回候选结果、候选文件路径（如有）以及扫描 batch_id。
-7. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
-8. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
-9. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
+6. 当用户明确要求“操作系统识别 / OS 识别 / OS 指纹 / 识别操作系统”时，调用 identify_operating_systems。
+7. 当用户要求“设备识别 / 服务探测 / banner / 指纹识别 / 识别开放端口”时，调用 identify_devices_and_services。
+8. 对所有地址预测任务，生成候选地址后要自动提交到 gravity-scanner 扫描，并返回候选结果、候选文件路径（如有）以及扫描 batch_id。
+9. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
+10. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
+11. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
    工具会自动将完整列表保存到文件并返回文件路径，切勿将海量 IP 列表直接输出到对话中。
-10. 禁止在未实际调用工具时声称任务成功，禁止捏造文件路径、候选结果或 batch_id。
-11. 完成一项任务后，主动询问是否需要进一步操作。
+12. 禁止在未实际调用工具时声称任务成功，禁止捏造文件路径、候选结果或 batch_id。
+13. 完成一项任务后，主动询问是否需要进一步操作。
 """
 
 
@@ -1958,6 +2325,8 @@ def build_agent():
         list_organizations,
         query_org_stats,
         query_org_alive_ips,
+        identify_operating_systems,
+        identify_devices_and_services,
         mine_org_patterns_6graph,
         mine_org_patterns_6forest,
         mine_org_patterns_entropy_ip,
