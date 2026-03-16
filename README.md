@@ -496,6 +496,7 @@ Web 常用接口包括：
 
 ## 进一步阅读
 
+- 项目汇报报告：[docs/presentation_report.md](docs/presentation_report.md)
 - 技术报告：[docs/technical_report.md](docs/technical_report.md)
 - Agent 说明：[agent/README.md](agent/README.md)
 - service_identify 说明：[service_identify/README.md](service_identify/README.md)
