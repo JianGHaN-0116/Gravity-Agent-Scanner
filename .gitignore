@@ -1,41 +1,22 @@
-# Rust 编译产物
-gravity-scanner/target/
+__pycache__/
+*.py[cod]
 
-# SQLite 数据库文件（运行时生成）
 *.db
 *.db-shm
 *.db-wal
 
-# 扫描结果数据（运行时生成）
-data/
+runtime/
 
-# Python 缓存
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-
-# 临时文件
 *.tmp
-*.txt.tmp
 *.log
-
-# 上传/下载目录（运行时生成）
+.vscode/
 upload/
 download/
-.vscode/
-
-# Flask secret key
-.secret_key
-
-# 根目录下运行时产生的 txt 文件（如 alive_*.txt）
-alive_*.txt
-
-# 环境变量文件
-.env
-.pfx2as
-aliased-prefixes.txt
-.pdf
-
-dnslog/
+runtime/
 runs/
+.secret_key
+target/
+gravity-scanner/target/
+6SENSE/aliased-prefixes.txt
+6SENSE/routeviews-rv6-20260309-1200.pfx2as
+6SENSE/routeviews-rv6-20260309-1200.pfx2as.rounded

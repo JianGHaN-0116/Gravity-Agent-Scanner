@@ -30,7 +30,7 @@ enum Commands {
         /// Agent 并发数，0 表示不限制（默认）
         #[arg(short, long, default_value_t = 0)]
         concurrency: usize,
-        /// 手动指定 Agent 出口 IPv6 地址（不填则自动检测）
+        /// 手动指定 Agent 出口 IP 地址（IPv4/IPv6，不填则自动检测）
         #[arg(long)]
         source_ip: Option<String>,
         /// 禁用内置 Agent（仅运行 Master HTTP 服务）
@@ -53,6 +53,7 @@ enum Commands {
         server: String,
         #[arg(short, long, default_value_t = 100)]
         concurrency: usize,
+        /// 手动指定 Agent 出口 IP 地址（IPv4/IPv6，不填则自动检测）
         #[arg(long)]
         source_ip: Option<String>,
     },

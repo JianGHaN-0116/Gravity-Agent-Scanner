@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import html
 import ipaddress
 import json
@@ -11,12 +12,13 @@ import random
 import re
 import socket
 import ssl
+import struct
 import time
 import zlib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from .nmap_fingerprints import NmapOsDatabase, NmapServiceProbes
@@ -74,17 +76,24 @@ HTTP_HINT_PORTS = {
 }
 TLS_HINT_PORTS = {443, 465, 563, 636, 8443, 9443, 10443}
 SSH_HINT_PORTS = {22, 2222}
+SMTP_HINT_PORTS = {25, 587, 2525}
+REDIS_HINT_PORTS = {6379, 6380, 16379}
+MYSQL_HINT_PORTS = {3306, 33060}
+RTSP_HINT_PORTS = {554, 8554}
 TEXT_BANNER_LIMIT = 4096
 OS_SEQ_SAMPLE_COUNT = 6
 OS_SEQ_GAP_SEC = 0.1
 TITLE_RE = re.compile(r"(?is)<title[^>]*>\s*(.*?)\s*</title>")
+SMALL_UDP_NO_RESPONSE_REPORT_LIMIT = 64
 PORT_SERVICE_HINTS = {
+    25: "smtp",
     22: "ssh",
     53: "dns",
     80: "http",
     81: "http",
     443: "https",
     465: "smtps",
+    554: "rtsp",
     993: "imaps",
     995: "pop3s",
     3306: "mysql",
@@ -93,6 +102,137 @@ PORT_SERVICE_HINTS = {
     6379: "redis",
     8080: "http",
     8443: "https",
+}
+UDP_DEFAULT_PORTS_EXTRA = {
+    53,
+    69,
+    88,
+    123,
+    137,
+    138,
+    161,
+    162,
+    389,
+    443,
+    500,
+    514,
+    520,
+    623,
+    853,
+    1194,
+    1434,
+    1812,
+    1813,
+    1900,
+    3478,
+    3479,
+    3702,
+    4500,
+    5004,
+    5005,
+    5060,
+    5061,
+    5353,
+    5355,
+    5683,
+    5684,
+    784,
+    11211,
+}
+UDP_SERVICE_HINTS = {
+    53: "dns",
+    69: "tftp",
+    88: "kerberos",
+    123: "ntp",
+    137: "netbios-ns",
+    138: "netbios-dgm",
+    161: "snmp",
+    162: "snmptrap",
+    389: "cldap",
+    443: "quic",
+    500: "isakmp",
+    514: "syslog",
+    520: "rip",
+    623: "ipmi-rmcp",
+    784: "quic",
+    853: "dns-over-quic",
+    1194: "openvpn",
+    1434: "ms-sql-s",
+    1812: "radius",
+    1813: "radius-acct",
+    1900: "ssdp",
+    3478: "stun",
+    3479: "stun",
+    3702: "ws-discovery",
+    4500: "nat-t-ike",
+    5004: "rtp",
+    5005: "rtp",
+    5060: "sip",
+    5061: "sips",
+    5353: "mdns",
+    5355: "llmnr",
+    5683: "coap",
+    5684: "coaps",
+    11211: "memcached",
+}
+VERSION_FINGERPRINT_RULES: dict[str, list[dict[str, Any]]] = {
+    "http": [
+        {
+            "fields": ("server", "banner"),
+            "pattern": re.compile(
+                r"(?i)\b(?P<product>tengine|nginx|openresty|apache(?:/httpd)?|lighttpd|jetty|caddy|gunicorn|uvicorn|twistedweb|microsoft-iis)(?:[ /](?P<version>[0-9][\w.\-]+))?"
+            ),
+        },
+    ],
+    "https": [
+        {
+            "fields": ("server", "banner"),
+            "pattern": re.compile(
+                r"(?i)\b(?P<product>tengine|nginx|openresty|apache(?:/httpd)?|lighttpd|jetty|caddy|gunicorn|uvicorn|twistedweb|microsoft-iis)(?:[ /](?P<version>[0-9][\w.\-]+))?"
+            ),
+        },
+    ],
+    "ssh": [
+        {
+            "fields": ("banner", "product"),
+            "pattern": re.compile(
+                r"(?i)^SSH-[0-9.]+-(?P<product>OpenSSH|Dropbear|libssh|TinySSH|Sun_SSH|RomSShell|Cisco-[\w-]+|AsyncSSH|PuTTY)(?:[_ -](?P<version>[A-Za-z0-9][\w.\-p]+))?"
+            ),
+        },
+    ],
+    "smtp": [
+        {
+            "fields": ("banner", "product", "info"),
+            "pattern": re.compile(
+                r"(?i)\b(?P<product>Postfix|Exim|Sendmail|Exchange|OpenSMTPD|Haraka|Courier|qmail)(?:[ /-](?P<version>[0-9][\w.\-]+))?"
+            ),
+        },
+    ],
+    "redis": [
+        {
+            "fields": ("info", "banner", "summary"),
+            "pattern": re.compile(r"(?i)redis[_ -]?version[:=](?P<version>[0-9][\w.\-]+)"),
+            "default_product": "Redis",
+        },
+        {
+            "fields": ("banner", "summary"),
+            "pattern": re.compile(r"(?i)\b(?P<product>Redis)\b(?:[ /-](?P<version>[0-9][\w.\-]+))?"),
+        },
+    ],
+    "mysql": [
+        {
+            "fields": ("product", "banner", "summary"),
+            "pattern": re.compile(r"(?i)\b(?P<product>MariaDB|MySQL)(?:[ /-](?P<version>[0-9][\w.\-]+))?"),
+        },
+    ],
+    "rtsp": [
+        {
+            "fields": ("server", "banner"),
+            "pattern": re.compile(
+                r"(?i)\b(?P<product>LIVE555|GStreamer|VLC|QuickTime Streaming Server|DahuaRtspServer|Hipcam RealServer|Rtsp Server)(?:[ /-](?P<version>[0-9][\w.\-]+))?"
+            ),
+        },
+    ],
 }
 OS_DISCOVERY_PORTS = [
     21, 22, 23, 25, 53, 80, 81, 110, 111, 135, 139, 143, 443, 445,
@@ -146,6 +286,15 @@ class RawTcpProbeResult:
     reason: str | None = None
 
 
+@dataclass(slots=True)
+class UdpProbeResult:
+    state: str
+    payload: bytes | None = None
+    latency_ms: float | None = None
+    error: str | None = None
+    reason: str | None = None
+
+
 def _ts_now() -> str:
     return datetime.now().strftime(ISO_TS)
 
@@ -184,6 +333,14 @@ def _set_bitmap(bitmap: bytearray, port: int) -> None:
     bitmap[index] |= 1 << shift
 
 
+def _bitmap_has(bitmap: bytes | bytearray, port: int) -> bool:
+    index = port // 8
+    shift = port % 8
+    if index >= len(bitmap):
+        return False
+    return bool(bitmap[index] & (1 << shift))
+
+
 def _bitmap_hex(bitmap: bytearray) -> str:
     return bitmap.hex()
 
@@ -196,7 +353,7 @@ def _port_display_name(service: str) -> str:
 
 def _display_service_label(service_row: dict[str, Any]) -> str:
     service = _port_display_name(str(service_row.get("service") or "unknown"))
-    if service != "unknown" and service_row.get("status") in {"softmatch", "port_hint", "syn_ack_only"}:
+    if service != "unknown" and service_row.get("status") in {"softmatch", "port_hint", "syn_ack_only", "open_filtered"}:
         return f"{service}?"
     return service
 
@@ -267,14 +424,26 @@ def _parse_int_pair(spec: str, *, label: str) -> tuple[int, int]:
     return start, end
 
 
-def _select_timing_profile_name(requested_timing: str, ports: list[int]) -> str:
+def _deep_merge_dict(target: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _deep_merge_dict(target[key], value)
+        else:
+            target[key] = value
+    return target
+
+
+def _select_timing_profile_name(requested_timing: str, ports: list[int], udp_ports: list[int] | None = None) -> str:
     if requested_timing != "auto":
         return requested_timing
-    return "aggressive" if len(ports) == MAX_PORT else "normal"
+    udp_count = len(udp_ports or [])
+    if len(ports) == MAX_PORT or udp_count == MAX_PORT or len(ports) + udp_count >= 4096:
+        return "aggressive"
+    return "normal"
 
 
-def _resolve_timing_config(args: argparse.Namespace, ports: list[int]) -> dict[str, Any]:
-    profile_name = _select_timing_profile_name(args.timing, ports)
+def _resolve_timing_config(args: argparse.Namespace, ports: list[int], udp_ports: list[int] | None = None) -> dict[str, Any]:
+    profile_name = _select_timing_profile_name(args.timing, ports, udp_ports)
     config = dict(TIMING_PRESETS[profile_name])
     config["timing_profile"] = profile_name
     for key in (
@@ -310,6 +479,18 @@ def _preview_ports(ports: list[int], *, head: int = 12, tail: int = 4) -> str:
     left = ",".join(str(p) for p in ports[:head])
     right = ",".join(str(p) for p in ports[-tail:])
     return f"{left},...,{right}"
+
+
+def _empty_udp_counts() -> dict[str, int]:
+    return {
+        "identified": 0,
+        "softmatch": 0,
+        "responsive": 0,
+        "open_filtered": 0,
+        "closed": 0,
+        "no_response": 0,
+        "error": 0,
+    }
 
 
 def _http_host_header(ip: str) -> str:
@@ -378,6 +559,10 @@ def _guess_banner_service(banner: str) -> tuple[str, list[str]]:
         return "ssh", hints
     if lower.startswith("220") and "smtp" in lower:
         return "smtp", hints
+    if lower.startswith("+pong") or lower.startswith("-noauth") or lower.startswith("-err"):
+        return "redis", hints
+    if lower.startswith("rtsp/1.0"):
+        return "rtsp", hints
     if "ftp" in lower:
         return "ftp", hints
     if "imap" in lower:
@@ -391,6 +576,83 @@ def _guess_banner_service(banner: str) -> tuple[str, list[str]]:
     if "mongodb" in lower:
         return "mongodb", hints
     return "unknown", hints
+
+
+def _apply_version_fingerprints(service_row: dict[str, Any]) -> dict[str, Any]:
+    service = str(service_row.get("service") or "unknown")
+    metadata = dict(service_row.get("metadata") or {})
+    if service == "https":
+        candidate_rules = VERSION_FINGERPRINT_RULES.get("https", [])
+    else:
+        candidate_rules = VERSION_FINGERPRINT_RULES.get(service, [])
+    for rule in candidate_rules:
+        for field in rule.get("fields", ()):
+            value = metadata.get(field)
+            if value is None and field in {"banner", "summary"}:
+                value = service_row.get(field)
+            if not value:
+                continue
+            match = rule["pattern"].search(str(value))
+            if not match:
+                continue
+            product = match.groupdict().get("product") or rule.get("default_product")
+            version = match.groupdict().get("version")
+            info = match.groupdict().get("info")
+            if product and not metadata.get("product"):
+                metadata["product"] = product
+            if version and not metadata.get("version"):
+                metadata["version"] = version
+            if info and not metadata.get("info"):
+                metadata["info"] = info
+            break
+    service_row["metadata"] = metadata
+    return service_row
+
+
+def _parse_mysql_handshake(data: bytes) -> dict[str, Any] | None:
+    if len(data) < 6:
+        return None
+    payload_length = data[0] | (data[1] << 8) | (data[2] << 16)
+    if payload_length <= 0 or len(data) < payload_length + 4:
+        return None
+    payload = data[4:4 + payload_length]
+    if not payload:
+        return None
+    protocol_version = payload[0]
+    if protocol_version == 0 or protocol_version > 0x20:
+        return None
+    try:
+        version_end = payload.index(b"\x00", 1)
+    except ValueError:
+        return None
+    version_text = _decode_text(payload[1:version_end]).strip()
+    if not version_text:
+        return None
+    product = "MariaDB" if "mariadb" in version_text.lower() else "MySQL"
+    return {
+        "protocol_version": protocol_version,
+        "product": product,
+        "version": version_text,
+        "banner": f"{product} handshake protocol {protocol_version}",
+    }
+
+
+def _parse_rtsp_response(data: bytes) -> dict[str, Any] | None:
+    text = _decode_text(data)
+    if not text.upper().startswith("RTSP/"):
+        return None
+    head, _, _ = text.partition("\r\n\r\n")
+    lines = [line.strip() for line in head.split("\r\n") if line.strip()]
+    if not lines:
+        return None
+    status_line = lines[0]
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    return {"status_line": status_line, "headers": headers}
 
 
 def _device_hints_from_metadata(service: str, metadata: dict[str, Any]) -> list[str]:
@@ -530,6 +792,133 @@ def _merge_device_profiles(
     return merged
 
 
+def _service_evidence(service_row: dict[str, Any]) -> list[str]:
+    metadata = dict(service_row.get("metadata") or {})
+    evidence: list[str] = []
+    summary = str(service_row.get("summary") or "").strip()
+    banner = str(service_row.get("banner") or "").strip()
+    if summary:
+        evidence.append(summary)
+    if banner and banner != summary:
+        evidence.append(f"banner={banner}")
+    for key in (
+        "product",
+        "version",
+        "server",
+        "title",
+        "tls_version",
+        "cipher",
+        "nmap_probe",
+        "builtin_probe",
+        "discovery_reason",
+        "connect_evidence",
+        "info",
+        "os_hint",
+        "device_type_hint",
+    ):
+        value = metadata.get(key)
+        if value:
+            evidence.append(f"{key}={value}")
+    return list(dict.fromkeys(evidence))
+
+
+def _summarize_os_profile(os_profile: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not os_profile:
+        return None
+    match_points = os_profile.get("match_points")
+    possible_points = os_profile.get("possible_points")
+    evidence: list[str] = []
+    if match_points is not None and possible_points is not None:
+        evidence.append(f"match_points={match_points}/{possible_points}")
+    if os_profile.get("open_ports"):
+        evidence.append("open_ports=" + ",".join(str(port) for port in os_profile.get("open_ports") or []))
+    return {
+        "name": os_profile.get("name"),
+        "accuracy": os_profile.get("accuracy"),
+        "vendor": os_profile.get("vendor"),
+        "os_family": os_profile.get("os_family"),
+        "generation": os_profile.get("generation"),
+        "device_type": os_profile.get("device_type"),
+        "cpes": list(os_profile.get("cpes") or []),
+        "evidence": evidence,
+    }
+
+
+def _summarize_target_state(target: dict[str, Any]) -> dict[str, Any]:
+    services = sorted(
+        list(target.get("services") or []),
+        key=lambda row: (int(row.get("port", 0)), str(row.get("transport") or "tcp")),
+    )
+    discovery = dict(target.get("discovery") or {})
+    service_keys = {
+        (int(row.get("port", 0)), str(row.get("transport") or "tcp"))
+        for row in services
+    }
+
+    open_ports: list[str] = [f"{int(port)}/tcp" for port in discovery.get("open_ports") or []]
+    for row in services:
+        port = int(row.get("port", 0))
+        transport = str(row.get("transport") or "tcp")
+        label = f"{port}/{transport}"
+        if transport == "udp" or (port, transport) not in service_keys:
+            if label not in open_ports:
+                open_ports.append(label)
+        elif label not in open_ports:
+            open_ports.append(label)
+
+    port_service_map = [
+        {
+            "port": f"{int(row.get('port', 0))}/{str(row.get('transport') or 'tcp')}",
+            "service": row.get("service") or "unknown",
+            "status": row.get("status"),
+            "version": _service_version(row) or None,
+            "evidence": _service_evidence(row),
+        }
+        for row in services
+    ]
+
+    open_services = list(
+        dict.fromkeys(
+            str(row.get("service") or "unknown")
+            for row in services
+            if str(row.get("service") or "unknown") != "unknown"
+        )
+    )
+    os_summary = _summarize_os_profile(target.get("os_profile"))
+    device_profile = dict(target.get("device_profile") or {})
+    return {
+        "ip": target.get("ip"),
+        "status": target.get("status"),
+        "os": os_summary,
+        "open_ports": open_ports,
+        "open_services": open_services,
+        "port_service_map": port_service_map,
+        "judgment_evidence": {
+            "device_profile": list(device_profile.get("evidence") or []),
+            "os": list((os_summary or {}).get("evidence") or []),
+        },
+        "error": target.get("error"),
+    }
+
+
+def _summarize_state_report(data: dict[str, Any]) -> dict[str, Any]:
+    targets = data.get("targets") or {}
+    ordered_targets = data.get("targets_order") or list(targets)
+    return {
+        "task_id": data.get("task_id"),
+        "status": data.get("status"),
+        "created_at": data.get("created_at"),
+        "updated_at": data.get("updated_at"),
+        "completed_at": data.get("completed_at"),
+        "target_count": len(ordered_targets),
+        "results": {
+            ip: _summarize_target_state(targets[ip])
+            for ip in ordered_targets
+            if ip in targets
+        },
+    }
+
+
 class _StateStore:
     def __init__(
         self,
@@ -544,6 +933,7 @@ class _StateStore:
         self.task_dir = AGENT_JOBS_ROOT / "service_identify" / task_id
         self.task_dir.mkdir(parents=True, exist_ok=True)
         self.state_file = self.task_dir / "state.json"
+        self.runtime_state_file = self.task_dir / "runtime_state.json"
         self.ordered_targets = ordered_targets
         self.ordered_ports = ordered_ports
         self._lock = asyncio.Lock()
@@ -600,6 +990,15 @@ class _StateStore:
                         "services": {},
                         "counts": {},
                     },
+                    "udp": {
+                        "completed": False,
+                        "updated_at": now,
+                        "scanned_ports": 0,
+                        "responsive_ports": 0,
+                        "counts": _empty_udp_counts(),
+                        "services": [],
+                        "observed_ports": [],
+                    },
                     "services": [],
                     "service_status_counts": {},
                     "device_profile": None,
@@ -608,27 +1007,39 @@ class _StateStore:
                 for ip in ordered_targets
             },
         }
-        if self.state_file.exists():
+        if self.runtime_state_file.exists() or self.state_file.exists():
             self.load()
         else:
             self.save()
 
     def load(self) -> None:
+        source = self.runtime_state_file if self.runtime_state_file.exists() else self.state_file
         try:
-            self.data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.data = json.loads(source.read_text(encoding="utf-8"))
         except Exception as exc:
-            raise ServiceIdentifyError(f"读取状态文件失败: {self.state_file}: {exc}") from exc
+            raise ServiceIdentifyError(f"读取状态文件失败: {source}: {exc}") from exc
 
     def save(self) -> None:
         self.data["updated_at"] = _ts_now()
-        self.state_file.write_text(
+        self.runtime_state_file.write_text(
             json.dumps(self.data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.state_file.write_text(
+            json.dumps(_summarize_state_report(self.data), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
     async def update_target(self, ip: str, payload: dict[str, Any]) -> None:
         async with self._lock:
             self.data["targets"][ip] = payload
+            self.save()
+
+    async def patch_target(self, ip: str, patch: dict[str, Any]) -> None:
+        async with self._lock:
+            current = self.data["targets"].setdefault(ip, {})
+            _deep_merge_dict(current, patch)
+            current["updated_at"] = _ts_now()
             self.save()
 
     async def mark_completed(self) -> None:
@@ -651,6 +1062,7 @@ class ServiceIdentifier:
         discovery_batch_size: int = 512,
         discovery_batch_jitter_ms: tuple[int, int] = (5, 20),
         inter_port_delay_ms: tuple[int, int] = (50, 300),
+        udp_concurrency: int | None = None,
         discovery_mode: str = "auto",
     ) -> None:
         if discovery_timeout <= 0 or connect_timeout <= 0 or read_timeout <= 0 or tls_timeout <= 0:
@@ -664,6 +1076,7 @@ class ServiceIdentifier:
         self.discovery_batch_size = max(1, discovery_batch_size)
         self.discovery_batch_jitter_ms = discovery_batch_jitter_ms
         self.inter_port_delay_ms = inter_port_delay_ms
+        self.udp_concurrency = max(1, int(udp_concurrency or min(64, max(16, discovery_concurrency // 8 or 16))))
         self._rand = random.Random()
         self.discovery_mode = self._normalize_discovery_mode(discovery_mode)
         self.nmap_service_probes = NmapServiceProbes.load()
@@ -687,6 +1100,30 @@ class ServiceIdentifier:
             **TIMING_PRESETS[profile_name],
             "timing_profile": profile_name,
         }
+
+    @staticmethod
+    def default_udp_ports() -> list[int]:
+        ports = set(UDP_DEFAULT_PORTS_EXTRA)
+        probes = NmapServiceProbes.load()
+        if probes is not None:
+            ports.update(probes.ports_for_protocol("UDP"))
+        return sorted(port for port in ports if 1 <= port <= MAX_PORT)
+
+    @staticmethod
+    def resolve_udp_ports(spec: str | None) -> tuple[list[int], bool, str]:
+        text = (spec or "").strip().lower()
+        if text in {"", "default", "udp-default", "udp_default"}:
+            return ServiceIdentifier.default_udp_ports(), False, "default"
+        if text in {"none", "off", "disable", "disabled"}:
+            return [], False, "none"
+        ports = ServiceIdentifier.parse_ports(spec)
+        scan_mode = "all" if text == "all" else "custom"
+        report_no_response = scan_mode == "custom" and len(ports) <= SMALL_UDP_NO_RESPONSE_REPORT_LIMIT
+        return ports, report_no_response, scan_mode
+
+    @staticmethod
+    def parse_udp_ports(spec: str | None) -> list[int]:
+        return ServiceIdentifier.resolve_udp_ports(spec)[0]
 
     @staticmethod
     def _syn_available() -> bool:
@@ -867,11 +1304,15 @@ class ServiceIdentifier:
         targets: list[str],
         *,
         ports: list[int] | None = None,
+        udp_ports: list[int] | None = None,
+        udp_report_no_response: bool = False,
+        udp_scan_mode: str = "custom",
         max_workers: int = 8,
         task_id: str | None = None,
         resume: bool = True,
         service_detection: bool = True,
         os_detection: bool = True,
+        on_target_complete: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         normalized_targets = _ensure_ipv6_targets(targets)
         if not normalized_targets:
@@ -897,8 +1338,13 @@ class ServiceIdentifier:
                 "discovery_batch_size": self.discovery_batch_size,
                 "discovery_batch_jitter_ms": list(self.discovery_batch_jitter_ms),
                 "inter_port_delay_ms": list(self.inter_port_delay_ms),
+                "udp_concurrency": self.udp_concurrency,
                 "service_detection": service_detection,
                 "os_detection": os_detection,
+                "udp_port_count": len(udp_ports or []),
+                "udp_ports_preview": _preview_ports(udp_ports or []),
+                "udp_scan_mode": udp_scan_mode,
+                "udp_report_no_response": udp_report_no_response,
             },
         )
 
@@ -912,6 +1358,9 @@ class ServiceIdentifier:
                 resume=resume,
                 service_detection=service_detection,
                 os_detection=os_detection,
+                udp_ports=sorted(set(udp_ports or [])),
+                udp_report_no_response=udp_report_no_response,
+                on_target_complete=on_target_complete,
             )
         )
         result = {
@@ -932,8 +1381,13 @@ class ServiceIdentifier:
             "discovery_mode": self._effective_discovery_mode(),
             "discovery_batch_jitter_ms": list(self.discovery_batch_jitter_ms),
             "inter_port_delay_ms": list(self.inter_port_delay_ms),
+            "udp_concurrency": self.udp_concurrency,
             "service_detection": service_detection,
             "os_detection": os_detection,
+            "udp_port_count": len(udp_ports or []),
+            "udp_ports_preview": _preview_ports(sorted(set(udp_ports or []))),
+            "udp_scan_mode": udp_scan_mode,
+            "udp_report_no_response": udp_report_no_response,
             "target_count": len(normalized_targets),
             "results": results,
         }
@@ -949,6 +1403,9 @@ class ServiceIdentifier:
         resume: bool,
         service_detection: bool,
         os_detection: bool,
+        udp_ports: list[int],
+        udp_report_no_response: bool,
+        on_target_complete: Callable[[dict[str, Any]], None] | None,
     ) -> list[dict[str, Any]]:
         semaphore = asyncio.Semaphore(max_workers)
         results_by_ip: dict[str, dict[str, Any]] = {}
@@ -957,15 +1414,22 @@ class ServiceIdentifier:
             async with semaphore:
                 entry = state.data["targets"].get(ip, {})
                 if resume and entry.get("status") == "completed":
-                    results_by_ip[ip] = self._finalize_result_from_state(entry)
+                    finalized = self._finalize_result_from_state(entry)
+                    results_by_ip[ip] = finalized
+                    if on_target_complete is not None:
+                        on_target_complete(finalized)
                     return
-                await state.update_target(ip, {**entry, "status": "running", "updated_at": _ts_now()})
+                await state.patch_target(ip, {"status": "running"})
                 try:
                     target_payload = await self._scan_target(
                         ip,
                         ordered_ports,
+                        state=state,
+                        resume_entry=entry if resume else None,
                         service_detection=service_detection,
                         os_detection=os_detection,
+                        udp_ports=udp_ports,
+                        udp_report_no_response=udp_report_no_response,
                     )
                 except Exception as exc:
                     now = _ts_now()
@@ -976,7 +1440,10 @@ class ServiceIdentifier:
                         "error": str(exc),
                     }
                 await state.update_target(ip, target_payload)
-                results_by_ip[ip] = self._finalize_result_from_state(target_payload)
+                finalized = self._finalize_result_from_state(target_payload)
+                results_by_ip[ip] = finalized
+                if on_target_complete is not None:
+                    on_target_complete(finalized)
 
         await asyncio.gather(*(scan_one(ip) for ip in targets))
         await state.mark_completed()
@@ -1005,14 +1472,51 @@ class ServiceIdentifier:
         ip: str,
         ordered_ports: list[int],
         *,
+        state: _StateStore,
+        resume_entry: dict[str, Any] | None,
         service_detection: bool,
         os_detection: bool,
+        udp_ports: list[int],
+        udp_report_no_response: bool,
     ) -> dict[str, Any]:
-        discovery = await self._discover_ports(ip, ordered_ports)
-        services: list[dict[str, Any]] = []
-        service_status_counts: dict[str, int] = {}
-        fingerprint_bitmap = bytearray(BITMAP_BYTES)
-        service_map: dict[str, dict[str, Any]] = {}
+        resume_entry = dict(resume_entry or {})
+        resume_discovery = dict(resume_entry.get("discovery") or {})
+        resume_fingerprint = dict(resume_entry.get("fingerprint") or {})
+        discovery = await self._discover_ports(
+            ip,
+            ordered_ports,
+            resume_state=resume_discovery,
+            progress_cb=lambda snapshot: state.patch_target(
+                ip,
+                {
+                    "progress": {
+                        "discovery_scanned_ports": snapshot["scanned_ports"],
+                        "discovery_pct": round((snapshot["scanned_ports"] / max(1, len(ordered_ports))) * 100.0, 2),
+                        "open_ports": len(snapshot["open_ports"]),
+                    },
+                    "discovery": {
+                        "completed": snapshot["scanned_ports"] >= len(ordered_ports),
+                        "updated_at": _ts_now(),
+                        "scanned_bitmap": snapshot["scanned_bitmap"],
+                        "state_bitmaps": snapshot["state_bitmaps"],
+                        "counts": snapshot["counts"],
+                        "open_ports_preview": snapshot["open_ports"][:32],
+                        "open_port_count": len(snapshot["open_ports"]),
+                        "scanned_ports": snapshot["scanned_ports"],
+                        "observed_ports": snapshot["observed_ports"],
+                    },
+                },
+            ),
+        )
+        existing_services = dict(resume_fingerprint.get("services") or {})
+        services: list[dict[str, Any]] = [existing_services[key] for key in sorted(existing_services, key=lambda item: int(item))]
+        service_status_counts: dict[str, int] = dict(
+            resume_entry.get("service_status_counts") or resume_fingerprint.get("counts") or {}
+        )
+        fingerprint_bitmap = bytearray.fromhex(
+            str(resume_fingerprint.get("scanned_bitmap") or _bitmap_hex(bytearray(BITMAP_BYTES)))
+        )
+        service_map: dict[str, dict[str, Any]] = dict(existing_services)
         open_port_meta = {
             int(row["port"]): row
             for row in discovery["observed_ports"]
@@ -1020,8 +1524,10 @@ class ServiceIdentifier:
         }
 
         if service_detection:
-            for idx, port in enumerate(discovery["open_ports"]):
-                if idx:
+            already_scanned_tcp = {int(port_text) for port_text in service_map}
+            pending_tcp_ports = [port for port in discovery["open_ports"] if port not in already_scanned_tcp]
+            for idx, port in enumerate(pending_tcp_ports):
+                if idx or services:
                     await asyncio.sleep(self._rand.randint(*self.inter_port_delay_ms) / 1000.0)
                 svc = await self._identify_open_port(ip, port, discovery_meta=open_port_meta.get(port))
                 services.append(svc)
@@ -1029,6 +1535,66 @@ class ServiceIdentifier:
                 _set_bitmap(fingerprint_bitmap, port)
                 status = svc.get("status", "unknown")
                 service_status_counts[status] = service_status_counts.get(status, 0) + 1
+                await state.patch_target(
+                    ip,
+                    {
+                        "progress": {
+                            "open_ports": len(discovery["open_ports"]),
+                            "fingerprint_scanned_ports": len(service_map),
+                            "fingerprint_pct": round((len(service_map) / max(1, len(discovery["open_ports"]))) * 100.0, 2),
+                        },
+                        "fingerprint": {
+                            "updated_at": _ts_now(),
+                            "scanned_bitmap": _bitmap_hex(fingerprint_bitmap),
+                            "services": service_map,
+                            "counts": service_status_counts,
+                        },
+                        "services": services,
+                        "service_status_counts": service_status_counts,
+                    },
+                )
+
+            udp_state = dict(resume_entry.get("udp") or {})
+            udp_observed_map = {
+                str(int(item["port"])): item
+                for item in (udp_state.get("observed_ports") or [])
+                if "port" in item
+            }
+            pending_udp_ports = [port for port in udp_ports if str(port) not in udp_observed_map]
+            udp_services = [
+                item
+                for item in (udp_state.get("services") or [])
+                if item.get("transport") == "udp"
+            ]
+            udp_counts = _empty_udp_counts()
+            for key, value in dict(udp_state.get("counts") or {}).items():
+                if key in udp_counts:
+                    udp_counts[key] = int(value)
+            services.extend(udp_services)
+            await self._scan_udp_ports(
+                ip,
+                pending_udp_ports,
+                state=state,
+                services=services,
+                udp_services=udp_services,
+                udp_observed_map=udp_observed_map,
+                udp_counts=udp_counts,
+                service_status_counts=service_status_counts,
+                include_no_response=udp_report_no_response,
+            )
+        else:
+            udp_state = dict(resume_entry.get("udp") or {})
+            udp_services = list(udp_state.get("services") or [])
+            udp_observed_map = {
+                str(int(item["port"])): item
+                for item in (udp_state.get("observed_ports") or [])
+                if "port" in item
+            }
+            udp_counts = _empty_udp_counts()
+            for key, value in dict(udp_state.get("counts") or {}).items():
+                if key in udp_counts:
+                    udp_counts[key] = int(value)
+            services.extend(udp_services)
 
         os_profile = await self._identify_os_profile(ip, discovery) if os_detection else None
         device_profile = _merge_device_profiles(
@@ -1036,17 +1602,18 @@ class ServiceIdentifier:
             os_profile,
         )
         now = _ts_now()
+        services.sort(key=lambda row: (int(row.get("port", 0)), str(row.get("transport") or "tcp")))
         target_payload = {
             "ip": ip,
             "status": "completed",
-            "created_at": now,
+            "created_at": resume_entry.get("created_at", now),
             "updated_at": now,
             "progress": {
                 "discovery_scanned_ports": discovery["scanned_ports"],
                 "discovery_pct": 100.0,
                 "open_ports": len(discovery["open_ports"]),
-                "fingerprint_scanned_ports": len(services),
-                "fingerprint_pct": 100.0,
+                "fingerprint_scanned_ports": len(service_map),
+                "fingerprint_pct": 100.0 if discovery["open_ports"] else 0.0,
             },
             "discovery": {
                 "completed": True,
@@ -1066,6 +1633,15 @@ class ServiceIdentifier:
                 "services": service_map,
                 "counts": service_status_counts,
             },
+            "udp": {
+                "completed": True,
+                "updated_at": now,
+                "scanned_ports": len(udp_ports),
+                "responsive_ports": len(udp_services),
+                "counts": udp_counts,
+                "services": udp_services,
+                "observed_ports": [udp_observed_map[key] for key in sorted(udp_observed_map, key=lambda item: int(item))],
+            },
             "services": services,
             "service_status_counts": service_status_counts,
             "device_profile": device_profile,
@@ -1073,6 +1649,74 @@ class ServiceIdentifier:
             "error": None,
         }
         return target_payload
+
+    async def _scan_udp_ports(
+        self,
+        ip: str,
+        pending_udp_ports: list[int],
+        *,
+        state: _StateStore,
+        services: list[dict[str, Any]],
+        udp_services: list[dict[str, Any]],
+        udp_observed_map: dict[str, dict[str, Any]],
+        udp_counts: dict[str, int],
+        service_status_counts: dict[str, int],
+        include_no_response: bool,
+    ) -> None:
+        if not pending_udp_ports:
+            return
+
+        semaphore = asyncio.Semaphore(self.udp_concurrency)
+        patch_interval = max(8, min(self.udp_concurrency, 32))
+
+        async def scan_one(port: int) -> tuple[int, dict[str, Any]]:
+            async with semaphore:
+                return port, await self._identify_udp_port(ip, port, include_no_response=include_no_response)
+
+        async def flush_state() -> None:
+            await state.patch_target(
+                ip,
+                {
+                    "udp": {
+                        "updated_at": _ts_now(),
+                        "scanned_ports": len(udp_observed_map),
+                        "responsive_ports": len(udp_services),
+                        "counts": udp_counts,
+                        "services": sorted(udp_services, key=lambda row: int(row.get("port", 0))),
+                        "observed_ports": [udp_observed_map[key] for key in sorted(udp_observed_map, key=lambda item: int(item))],
+                    },
+                    "services": sorted(services, key=lambda row: (int(row.get("port", 0)), str(row.get("transport") or "tcp"))),
+                    "service_status_counts": service_status_counts,
+                },
+            )
+
+        completed = 0
+        futures = [asyncio.create_task(scan_one(port)) for port in pending_udp_ports]
+        try:
+            for future in asyncio.as_completed(futures):
+                port, udp_result = await future
+                observation = dict(udp_result.get("observation") or {"port": port, "state": "error"})
+                udp_observed_map[str(port)] = observation
+                observed_state = str(observation.get("state") or "error")
+                if observed_state not in udp_counts:
+                    observed_state = "error"
+                    observation["state"] = observed_state
+                udp_counts[observed_state] += 1
+
+                udp_svc = udp_result.get("service")
+                if udp_svc is not None:
+                    udp_services.append(udp_svc)
+                    services.append(udp_svc)
+                    status = str(udp_svc.get("status") or "unknown")
+                    service_status_counts[status] = service_status_counts.get(status, 0) + 1
+
+                completed += 1
+                if udp_svc is not None or completed % patch_interval == 0 or completed == len(pending_udp_ports):
+                    await flush_state()
+        finally:
+            for future in futures:
+                if not future.done():
+                    future.cancel()
 
     async def _identify_os_profile(self, ip: str, discovery: dict[str, Any]) -> dict[str, Any] | None:
         if self.nmap_os_db is None or not self._os_detect_available():
@@ -1314,90 +1958,181 @@ class ServiceIdentifier:
                 result["CC"] = "N"
         return {key: value for key, value in result.items() if value != ""}
 
-    async def _discover_ports(self, ip: str, ordered_ports: list[int]) -> dict[str, Any]:
-        if self._effective_discovery_mode() == "syn":
-            return await self._discover_ports_syn(ip, ordered_ports)
+    def _resume_discovery_state(
+        self,
+        ordered_ports: list[int],
+        resume_state: dict[str, Any] | None,
+    ) -> tuple[bytearray, dict[str, bytearray], dict[str, int], dict[int, dict[str, Any]], list[int], list[int]]:
         scanned_bitmap = bytearray(BITMAP_BYTES)
         bitmaps = {name: bytearray(BITMAP_BYTES) for name in ("open", "closed", "filtered", "timeout", "error")}
         counts = {name: 0 for name in ("open", "closed", "filtered", "timeout", "error")}
-        observed_ports: list[dict[str, Any]] = []
-        open_ports: list[int] = []
+        observed_by_port: dict[int, dict[str, Any]] = {}
+        if resume_state:
+            try:
+                scanned_bitmap = bytearray.fromhex(str(resume_state.get("scanned_bitmap") or _bitmap_hex(scanned_bitmap)))
+            except ValueError:
+                scanned_bitmap = bytearray(BITMAP_BYTES)
+            for state_name in bitmaps:
+                try:
+                    bitmaps[state_name] = bytearray.fromhex(
+                        str((resume_state.get("state_bitmaps") or {}).get(state_name) or _bitmap_hex(bitmaps[state_name]))
+                    )
+                except ValueError:
+                    bitmaps[state_name] = bytearray(BITMAP_BYTES)
+            stored_counts = resume_state.get("counts") or {}
+            counts.update({name: int(stored_counts.get(name) or 0) for name in counts})
+            for row in resume_state.get("observed_ports") or []:
+                try:
+                    observed_by_port[int(row["port"])] = row
+                except Exception:
+                    continue
+        open_ports = sorted(port for port in ordered_ports if _bitmap_has(bitmaps["open"], port))
+        remaining_ports = [port for port in ordered_ports if not _bitmap_has(scanned_bitmap, port)]
+        return scanned_bitmap, bitmaps, counts, observed_by_port, open_ports, remaining_ports
+
+    @staticmethod
+    def _discovery_snapshot(
+        *,
+        counts: dict[str, int],
+        open_ports: list[int],
+        scanned_bitmap: bytearray,
+        bitmaps: dict[str, bytearray],
+        observed_by_port: dict[int, dict[str, Any]],
+    ) -> dict[str, Any]:
+        observed_ports = [observed_by_port[port] for port in sorted(observed_by_port)]
+        return {
+            "counts": dict(counts),
+            "open_ports": sorted(open_ports),
+            "scanned_ports": sum(counts.values()),
+            "scanned_bitmap": _bitmap_hex(scanned_bitmap),
+            "state_bitmaps": {name: _bitmap_hex(bitmap) for name, bitmap in bitmaps.items()},
+            "observed_ports": observed_ports,
+        }
+
+    async def _discover_ports(
+        self,
+        ip: str,
+        ordered_ports: list[int],
+        *,
+        resume_state: dict[str, Any] | None = None,
+        progress_cb: Any | None = None,
+    ) -> dict[str, Any]:
+        if self._effective_discovery_mode() == "syn":
+            return await self._discover_ports_syn(ip, ordered_ports, resume_state=resume_state, progress_cb=progress_cb)
+        scanned_bitmap, bitmaps, counts, observed_by_port, open_ports, remaining_ports = self._resume_discovery_state(
+            ordered_ports,
+            resume_state,
+        )
         sem = asyncio.Semaphore(self.discovery_concurrency)
 
         async def check_with_sem(port: int) -> PortCheckResult:
             async with sem:
                 return await self._check_port(ip, port)
 
-        for batch in _chunked(ordered_ports, self.discovery_batch_size):
+        if not remaining_ports:
+            return self._discovery_snapshot(
+                counts=counts,
+                open_ports=open_ports,
+                scanned_bitmap=scanned_bitmap,
+                bitmaps=bitmaps,
+                observed_by_port=observed_by_port,
+            )
+
+        for batch in _chunked(remaining_ports, self.discovery_batch_size):
             results = await asyncio.gather(*(check_with_sem(port) for port in batch))
             for item in results:
                 _set_bitmap(scanned_bitmap, item.port)
                 state_name = item.state if item.state in bitmaps else "error"
                 _set_bitmap(bitmaps[state_name], item.port)
                 counts[state_name] += 1
-                if state_name == "open":
+                if state_name == "open" and item.port not in open_ports:
                     open_ports.append(item.port)
                 if state_name in {"open", "closed", "error"} or len(ordered_ports) <= 64:
-                    observed_ports.append(
-                        {
-                            "port": item.port,
-                            "state": state_name,
-                            "latency_ms": item.latency_ms,
-                            "error": item.error,
-                            "reason": item.reason,
-                        }
+                    observed_by_port[item.port] = {
+                        "port": item.port,
+                        "state": state_name,
+                        "latency_ms": item.latency_ms,
+                        "error": item.error,
+                        "reason": item.reason,
+                    }
+            if progress_cb is not None:
+                await progress_cb(
+                    self._discovery_snapshot(
+                        counts=counts,
+                        open_ports=open_ports,
+                        scanned_bitmap=scanned_bitmap,
+                        bitmaps=bitmaps,
+                        observed_by_port=observed_by_port,
                     )
+                )
             await asyncio.sleep(self._rand.randint(*self.discovery_batch_jitter_ms) / 1000.0)
 
-        observed_ports.sort(key=lambda row: row["port"])
-        open_ports.sort()
-        return {
-            "counts": counts,
-            "open_ports": open_ports,
-            "scanned_ports": len(ordered_ports),
-            "scanned_bitmap": _bitmap_hex(scanned_bitmap),
-            "state_bitmaps": {name: _bitmap_hex(bitmap) for name, bitmap in bitmaps.items()},
-            "observed_ports": observed_ports,
-        }
+        return self._discovery_snapshot(
+            counts=counts,
+            open_ports=open_ports,
+            scanned_bitmap=scanned_bitmap,
+            bitmaps=bitmaps,
+            observed_by_port=observed_by_port,
+        )
 
-    async def _discover_ports_syn(self, ip: str, ordered_ports: list[int]) -> dict[str, Any]:
-        scanned_bitmap = bytearray(BITMAP_BYTES)
-        bitmaps = {name: bytearray(BITMAP_BYTES) for name in ("open", "closed", "filtered", "timeout", "error")}
-        counts = {name: 0 for name in ("open", "closed", "filtered", "timeout", "error")}
-        observed_ports: list[dict[str, Any]] = []
-        open_ports: list[int] = []
+    async def _discover_ports_syn(
+        self,
+        ip: str,
+        ordered_ports: list[int],
+        *,
+        resume_state: dict[str, Any] | None = None,
+        progress_cb: Any | None = None,
+    ) -> dict[str, Any]:
+        scanned_bitmap, bitmaps, counts, observed_by_port, open_ports, remaining_ports = self._resume_discovery_state(
+            ordered_ports,
+            resume_state,
+        )
 
-        for batch in _chunked(ordered_ports, self.discovery_batch_size):
+        if not remaining_ports:
+            return self._discovery_snapshot(
+                counts=counts,
+                open_ports=open_ports,
+                scanned_bitmap=scanned_bitmap,
+                bitmaps=bitmaps,
+                observed_by_port=observed_by_port,
+            )
+
+        for batch in _chunked(remaining_ports, self.discovery_batch_size):
             results = await asyncio.to_thread(self._syn_scan_batch, ip, batch)
             for item in results:
                 _set_bitmap(scanned_bitmap, item.port)
                 state_name = item.state if item.state in bitmaps else "error"
                 _set_bitmap(bitmaps[state_name], item.port)
                 counts[state_name] += 1
-                if state_name == "open":
+                if state_name == "open" and item.port not in open_ports:
                     open_ports.append(item.port)
                 if state_name in {"open", "closed", "filtered", "error"} or len(ordered_ports) <= 64:
-                    observed_ports.append(
-                        {
-                            "port": item.port,
-                            "state": state_name,
-                            "latency_ms": item.latency_ms,
-                            "error": item.error,
-                            "reason": item.reason,
-                        }
+                    observed_by_port[item.port] = {
+                        "port": item.port,
+                        "state": state_name,
+                        "latency_ms": item.latency_ms,
+                        "error": item.error,
+                        "reason": item.reason,
+                    }
+            if progress_cb is not None:
+                await progress_cb(
+                    self._discovery_snapshot(
+                        counts=counts,
+                        open_ports=open_ports,
+                        scanned_bitmap=scanned_bitmap,
+                        bitmaps=bitmaps,
+                        observed_by_port=observed_by_port,
                     )
+                )
             await asyncio.sleep(self._rand.randint(*self.discovery_batch_jitter_ms) / 1000.0)
 
-        observed_ports.sort(key=lambda row: row["port"])
-        open_ports.sort()
-        return {
-            "counts": counts,
-            "open_ports": open_ports,
-            "scanned_ports": len(ordered_ports),
-            "scanned_bitmap": _bitmap_hex(scanned_bitmap),
-            "state_bitmaps": {name: _bitmap_hex(bitmap) for name, bitmap in bitmaps.items()},
-            "observed_ports": observed_ports,
-        }
+        return self._discovery_snapshot(
+            counts=counts,
+            open_ports=open_ports,
+            scanned_bitmap=scanned_bitmap,
+            bitmaps=bitmaps,
+            observed_by_port=observed_by_port,
+        )
 
     def _syn_scan_batch(self, ip: str, ports: list[int]) -> list[PortCheckResult]:
         if not self._syn_available():
@@ -1505,19 +2240,19 @@ class ServiceIdentifier:
         if port in SSH_HINT_PORTS:
             ssh = await self._probe_ssh(ip, port)
             if ssh:
-                return ssh
+                return self._finalize_service_row(ssh)
             if discovery_reason == "syn-ack":
                 ssh = await self._probe_ssh_raw(ip, port)
                 if ssh:
-                    return ssh
+                    return self._finalize_service_row(ssh)
 
         if port in TLS_HINT_PORTS:
             tls = await self._probe_tls(ip, port, try_http=True)
             if tls:
-                return tls
+                return self._finalize_service_row(tls)
             http = await self._probe_http(ip, port)
             if http:
-                return http
+                return self._finalize_service_row(http)
 
         if port in HTTP_HINT_PORTS:
             http = await self._probe_http(ip, port)
@@ -1525,35 +2260,64 @@ class ServiceIdentifier:
                 if "https port" in str(http.get("summary", "")).lower():
                     tls = await self._probe_tls(ip, port, try_http=True)
                     if tls:
-                        return tls
-                return http
+                        return self._finalize_service_row(tls)
+                return self._finalize_service_row(http)
             tls = await self._probe_tls(ip, port, try_http=True)
             if tls:
-                return tls
+                return self._finalize_service_row(tls)
+
+        if port in SMTP_HINT_PORTS:
+            smtp = await self._probe_smtp(ip, port)
+            if smtp:
+                return self._finalize_service_row(smtp)
+        if port in REDIS_HINT_PORTS:
+            redis = await self._probe_redis(ip, port)
+            if redis:
+                return self._finalize_service_row(redis)
+        if port in MYSQL_HINT_PORTS:
+            mysql = await self._probe_mysql(ip, port)
+            if mysql:
+                return self._finalize_service_row(mysql)
+        if port in RTSP_HINT_PORTS:
+            rtsp = await self._probe_rtsp(ip, port)
+            if rtsp:
+                return self._finalize_service_row(rtsp)
 
         ssh = await self._probe_ssh(ip, port)
         if ssh:
-            return ssh
+            return self._finalize_service_row(ssh)
+        smtp = await self._probe_smtp(ip, port)
+        if smtp:
+            return self._finalize_service_row(smtp)
+        redis = await self._probe_redis(ip, port)
+        if redis:
+            return self._finalize_service_row(redis)
+        mysql = await self._probe_mysql(ip, port)
+        if mysql:
+            return self._finalize_service_row(mysql)
+        rtsp = await self._probe_rtsp(ip, port)
+        if rtsp:
+            return self._finalize_service_row(rtsp)
         banner = await self._probe_banner(ip, port)
         if banner:
-            return banner
+            return self._finalize_service_row(banner)
         if discovery_reason == "syn-ack":
             raw_banner = await self._probe_banner_raw(ip, port)
             if raw_banner:
-                return raw_banner
+                return self._finalize_service_row(raw_banner)
         http = await self._probe_http(ip, port)
         if http:
             if "https port" in str(http.get("summary", "")).lower():
                 tls = await self._probe_tls(ip, port, try_http=True)
                 if tls:
-                    return tls
-            return http
+                    return self._finalize_service_row(tls)
+            return self._finalize_service_row(http)
         tls = await self._probe_tls(ip, port, try_http=True)
         if tls:
-            return tls
+            return self._finalize_service_row(tls)
         nmap_probe = await self._probe_with_nmap_service_probes(ip, port)
         if nmap_probe:
-            return nmap_probe
+            return self._finalize_service_row(nmap_probe)
         connect_evidence = None
         if discovery_reason == "syn-ack":
             connect_evidence = await self._probe_connect_evidence(ip, port)
@@ -1577,6 +2341,15 @@ class ServiceIdentifier:
             "device_hints": [],
             "device_hint": None,
         }
+
+    def _finalize_service_row(self, service_row: dict[str, Any]) -> dict[str, Any]:
+        finalized = _apply_version_fingerprints(dict(service_row))
+        metadata = dict(finalized.get("metadata") or {})
+        finalized["metadata"] = metadata
+        finalized["device_hints"] = _device_hints_from_metadata(str(finalized.get("service") or "unknown"), metadata)
+        hints = finalized.get("device_hints") or []
+        finalized["device_hint"] = hints[0] if hints else None
+        return finalized
 
     async def _probe_ssh(self, ip: str, port: int) -> dict[str, Any] | None:
         started = time.perf_counter()
@@ -1870,6 +2643,487 @@ class ServiceIdentifier:
                 except Exception:
                     pass
 
+    def _udp_outcome(
+        self,
+        port: int,
+        state: str,
+        *,
+        service: dict[str, Any] | None = None,
+        latency_ms: float | None = None,
+        reason: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "state": state,
+            "observation": {
+                "port": port,
+                "state": state,
+                "latency_ms": latency_ms,
+                "reason": reason,
+                "error": error,
+            },
+            "service": self._finalize_service_row(service) if service is not None else None,
+        }
+
+    def _build_udp_service_row(
+        self,
+        port: int,
+        *,
+        service: str,
+        status: str,
+        summary: str,
+        banner: str | None,
+        metadata: dict[str, Any] | None = None,
+        latency_ms: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "port": port,
+            "transport": "udp",
+            "service": self._normalize_service_name(service),
+            "status": status,
+            "summary": summary,
+            "banner": banner,
+            "metadata": metadata or {},
+            "latency_ms": latency_ms,
+            "device_hints": [],
+            "device_hint": None,
+        }
+
+    @staticmethod
+    def _udp_response_preview(payload: bytes) -> str:
+        return _normalize_whitespace(_decode_text(payload[:160]))
+
+    @staticmethod
+    def _extract_text_header(text: str, header: str) -> str | None:
+        match = re.search(rf"(?im)^{re.escape(header)}\s*:\s*(.+)$", text)
+        if not match:
+            return None
+        value = _normalize_whitespace(match.group(1))
+        return value or None
+
+    def _udp_builtin_probe_payloads(self, ip: str, port: int) -> list[tuple[str, bytes]]:
+        if port == 53:
+            return [
+                (
+                    "dns-version-bind",
+                    b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03",
+                )
+            ]
+        if port == 69:
+            return [("tftp-rrq", b"\x00\x01nmap.txt\x00octet\x00")]
+        if port == 123:
+            return [
+                (
+                    "ntp-request",
+                    b"\xe3\x00\x04\xfa\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    b"\x00\x00\x00\x00\x00\x00\x00\x00\xc5\x4f\x23\x4b\x71\xb1\x52\xf3",
+                )
+            ]
+        if port in {161, 162}:
+            return [
+                (
+                    "snmp-public",
+                    b"0\x82\x00/\x02\x01\x00\x04\x06public\xa0\x82\x00 \x02\x04L3\xa7V\x02\x01\x00"
+                    b"\x02\x01\x000\x82\x00\x100\x82\x00\x0c\x06\x08+\x06\x01\x02\x01\x01\x05\x00\x05\x00",
+                )
+            ]
+        if port == 389:
+            return [
+                (
+                    "cldap-search",
+                    b"\x30\x84\x00\x00\x00\x2d\x02\x01\x07\x63\x84\x00\x00\x00\x24\x04\x00\x0a\x01\x00"
+                    b"\x0a\x01\x00\x02\x01\x00\x02\x01\x64\x01\x01\x00\x87\x0bobjectClass\x30\x84\x00\x00\x00\x00",
+                )
+            ]
+        if port == 623:
+            return [("ipmi-rmcp", b"\x06\x00\xff\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\x20\x18\xc8\x81\x00\x38\x8e\x04\xb5")]
+        if port == 1434:
+            return [("sqlping", b"\x02")]
+        if port in {1900, 3702}:
+            return [
+                (
+                    "ssdp-discover",
+                    (
+                        f"M-SEARCH * HTTP/1.1\r\nHOST: [{ip}]:1900\r\nMAN: \"ssdp:discover\"\r\n"
+                        f"MX: 1\r\nST: ssdp:all\r\n\r\n"
+                    ).encode(),
+                )
+            ]
+        if port in {3478, 3479}:
+            return [("stun-binding", b"\x00\x01\x00\x00\x21\x12\xa4\x42abcdefghijkl")]
+        if port == 5353:
+            return [
+                (
+                    "dns-sd",
+                    b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                    b"\x09_services\x07_dns-sd\x04_udp\x05local\x00\x00\x0c\x00\x01",
+                )
+            ]
+        if port in {5060, 5061}:
+            return [
+                (
+                    "sip-options",
+                    b"OPTIONS sip:nm SIP/2.0\r\n"
+                    b"Via: SIP/2.0/UDP nm;branch=foo;rport\r\n"
+                    b"From: <sip:nm@nm>;tag=root\r\n"
+                    b"To: <sip:nm2@nm2>\r\n"
+                    b"Call-ID: 50000\r\n"
+                    b"CSeq: 42 OPTIONS\r\n"
+                    b"Max-Forwards: 70\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Contact: <sip:nm@nm>\r\n"
+                    b"Accept: application/sdp\r\n\r\n",
+                )
+            ]
+        if port in {5683, 5684}:
+            return [("coap-core", b"@\x01\x01\xce\xbb.well-known\x04core")]
+        if port == 11211:
+            return [("memcached-stats", b"stats\r\n")]
+        return []
+
+    def _match_builtin_udp_signature(self, port: int, response: bytes) -> dict[str, Any] | None:
+        preview = self._udp_response_preview(response)
+        text = _decode_text(response[:512])
+        text_upper = text.upper()
+
+        if len(response) >= 12:
+            flags = struct.unpack("!H", response[2:4])[0]
+            if flags & 0x8000:
+                service = "dns"
+                if port == 5353:
+                    service = "mdns"
+                elif port == 5355:
+                    service = "llmnr"
+                banner = preview or service.upper()
+                return self._build_udp_service_row(
+                    port,
+                    service=service,
+                    status="identified",
+                    summary=f"{service.upper()} response received",
+                    banner=banner,
+                    metadata={
+                        "transaction_id": response[:2].hex(),
+                        "flags": format(flags, "04x"),
+                        "banner": banner,
+                    },
+                )
+
+        if port == 69 and len(response) >= 4:
+            opcode = struct.unpack("!H", response[:2])[0]
+            if opcode in {3, 5}:
+                return self._build_udp_service_row(
+                    port,
+                    service="tftp",
+                    status="identified",
+                    summary="TFTP response received",
+                    banner=preview or "TFTP",
+                    metadata={"opcode": opcode},
+                )
+
+        if port == 123 and len(response) >= 48:
+            version = (response[0] >> 3) & 0x07
+            mode = response[0] & 0x07
+            stratum = int(response[1])
+            return self._build_udp_service_row(
+                port,
+                service="ntp",
+                status="identified",
+                summary=f"NTP response received; version={version}; mode={mode}; stratum={stratum}",
+                banner=f"NTP v{version}",
+                metadata={"version": version, "mode": mode, "stratum": stratum},
+            )
+
+        if port in {161, 162} and response.startswith(b"\x30"):
+            version = None
+            if b"\x02\x01\x03" in response[:24]:
+                version = "3"
+            elif b"\x02\x01\x01" in response[:24]:
+                version = "2c"
+            elif b"\x02\x01\x00" in response[:24]:
+                version = "1"
+            return self._build_udp_service_row(
+                port,
+                service="snmp",
+                status="identified",
+                summary="SNMP response received",
+                banner=preview or "SNMP",
+                metadata={"snmp_version": version},
+            )
+
+        if port == 389 and response.startswith(b"\x30"):
+            return self._build_udp_service_row(
+                port,
+                service="cldap",
+                status="identified",
+                summary="CLDAP response received",
+                banner=preview or "CLDAP",
+                metadata={"banner": preview or None},
+            )
+
+        if port == 623 and len(response) >= 4 and response[0] == 0x06 and response[1] == 0x00:
+            return self._build_udp_service_row(
+                port,
+                service="ipmi-rmcp",
+                status="identified",
+                summary="IPMI RMCP response received",
+                banner=preview or "IPMI RMCP",
+                metadata={"banner": preview or None},
+            )
+
+        if port == 1434 and ("SERVERNAME;" in text_upper or "INSTANCENAME;" in text_upper):
+            return self._build_udp_service_row(
+                port,
+                service="ms-sql-s",
+                status="identified",
+                summary="SQL Server Browser response received",
+                banner=preview or "SQL Server Browser",
+                metadata={"banner": preview or None},
+            )
+
+        if port in {1900, 3702} and (
+            text_upper.startswith("HTTP/1.1")
+            or text_upper.startswith("NOTIFY * HTTP/1.1")
+            or "SSDP" in text_upper
+            or "UPNP" in text_upper
+        ):
+            server = self._extract_text_header(text, "Server")
+            location = self._extract_text_header(text, "Location")
+            st_value = self._extract_text_header(text, "ST") or self._extract_text_header(text, "NT")
+            summary_bits = [bit for bit in (server, st_value, location) if bit]
+            return self._build_udp_service_row(
+                port,
+                service="ssdp",
+                status="identified",
+                summary="; ".join(summary_bits) if summary_bits else "SSDP response received",
+                banner=preview or "SSDP",
+                metadata={"server": server, "location": location, "st": st_value},
+            )
+
+        if port in {3478, 3479} and len(response) >= 20 and response[4:8] == b"\x21\x12\xa4\x42":
+            return self._build_udp_service_row(
+                port,
+                service="stun",
+                status="identified",
+                summary=f"STUN response received; type=0x{response[:2].hex()}",
+                banner="STUN",
+                metadata={"message_type": response[:2].hex()},
+            )
+
+        if port in {5060, 5061} and text.startswith("SIP/2.0"):
+            server = self._extract_text_header(text, "Server") or self._extract_text_header(text, "User-Agent")
+            status_line = text.splitlines()[0].strip()
+            return self._build_udp_service_row(
+                port,
+                service="sip",
+                status="identified",
+                summary=server or status_line,
+                banner=status_line,
+                metadata={"server": server, "status_line": status_line},
+            )
+
+        if port in {5683, 5684} and len(response) >= 4 and (response[0] >> 6) == 1:
+            code = int(response[1])
+            return self._build_udp_service_row(
+                port,
+                service="coap",
+                status="identified",
+                summary=f"CoAP response received; code={code >> 5}.{code & 0x1F:02d}",
+                banner=preview or "CoAP",
+                metadata={"code": code, "token_length": response[0] & 0x0F},
+            )
+
+        if port == 11211 and (
+            text.startswith("STAT ")
+            or text.startswith("VERSION ")
+            or text.startswith("ERROR")
+            or text.startswith("END")
+        ):
+            version_match = re.search(r"(?im)^VERSION\s+([^\r\n]+)", text)
+            version = version_match.group(1).strip() if version_match else None
+            return self._build_udp_service_row(
+                port,
+                service="memcached",
+                status="identified",
+                summary=f"memcached {version}" if version else "memcached response received",
+                banner=preview or "memcached",
+                metadata={"version": version},
+            )
+
+        return None
+
+    async def _identify_udp_port(self, ip: str, port: int, *, include_no_response: bool) -> dict[str, Any]:
+        direct = await self._probe_udp_with_nmap_service_probes(ip, port)
+        if direct is not None:
+            return direct
+        builtin = await self._probe_udp_with_builtin_payloads(ip, port)
+        if builtin is not None:
+            return builtin
+        if include_no_response:
+            return self._udp_outcome(
+                port,
+                "open_filtered",
+                service=self._build_udp_service_row(
+                    port,
+                    service=UDP_SERVICE_HINTS.get(port, PORT_SERVICE_HINTS.get(port, "unknown")),
+                    status="open_filtered",
+                    summary="UDP no-response; open|filtered",
+                    banner=None,
+                    metadata={},
+                ),
+                reason="no-response",
+            )
+        return self._udp_outcome(port, "no_response", reason="no-response")
+
+    async def _probe_udp_with_nmap_service_probes(self, ip: str, port: int) -> dict[str, Any] | None:
+        if self.nmap_service_probes is None:
+            return None
+        fallback_service: dict[str, Any] | None = None
+        for probe in self.nmap_service_probes.probes_for_port(port, protocol="UDP", limit=12):
+            result = await self._send_udp_probe(
+                ip,
+                port,
+                probe.payload,
+                wait_s=max(self.read_timeout, probe.totalwaitms / 1000.0),
+            )
+            if result.state == "closed":
+                return self._udp_outcome(port, "closed", latency_ms=result.latency_ms, reason=result.reason, error=result.error)
+            if result.state != "responsive" or not result.payload:
+                continue
+            matched = self.nmap_service_probes.match_probe_response(probe, result.payload)
+            if matched:
+                service = self._normalize_service_name(str(matched.get("service") or "unknown"))
+                metadata = {
+                    "product": matched.get("product") or None,
+                    "version": matched.get("version") or None,
+                    "info": matched.get("info") or None,
+                    "hostname": matched.get("hostname") or None,
+                    "os_hint": matched.get("os") or None,
+                    "device_type_hint": matched.get("device_type") or None,
+                    "cpes": [item for item in matched.get("cpes") or [] if item],
+                    "nmap_probe": matched.get("probe_name"),
+                }
+                preview = self._udp_response_preview(result.payload)
+                summary_bits = [bit for bit in (metadata["product"], metadata["version"], metadata["info"]) if bit]
+                if not summary_bits:
+                    summary_bits = [preview or f"Fingerprint probe {probe.name} matched {service}"]
+                status = "softmatch" if matched.get("is_soft") else "identified"
+                return self._udp_outcome(
+                    port,
+                    status,
+                    service=self._build_udp_service_row(
+                        port,
+                        service=service,
+                        status=status,
+                        summary="; ".join(summary_bits),
+                        banner=preview if preview and "\x00" not in preview else None,
+                        metadata=metadata,
+                        latency_ms=result.latency_ms,
+                    ),
+                    latency_ms=result.latency_ms,
+                    reason=f"nmap-probe:{probe.name}",
+                )
+            builtin = self._match_builtin_udp_signature(port, result.payload)
+            if builtin is not None:
+                metadata = dict(builtin.get("metadata") or {})
+                metadata["nmap_probe"] = probe.name
+                builtin["metadata"] = metadata
+                builtin["latency_ms"] = result.latency_ms
+                return self._udp_outcome(
+                    port,
+                    "identified",
+                    service=builtin,
+                    latency_ms=result.latency_ms,
+                    reason=f"builtin-signature:{probe.name}",
+                )
+            if fallback_service is None:
+                preview = self._udp_response_preview(result.payload)
+                fallback_service = self._build_udp_service_row(
+                    port,
+                    service=UDP_SERVICE_HINTS.get(port, PORT_SERVICE_HINTS.get(port, "unknown")),
+                    status="responsive",
+                    summary=preview or f"UDP response received from probe {probe.name}",
+                    banner=preview if preview and "\x00" not in preview else None,
+                    metadata={"nmap_probe": probe.name, "banner_preview": preview or None},
+                    latency_ms=result.latency_ms,
+                )
+        if fallback_service is None:
+            return None
+        return self._udp_outcome(
+            port,
+            "responsive",
+            service=fallback_service,
+            latency_ms=fallback_service.get("latency_ms"),
+            reason="responsive-unmatched",
+        )
+
+    async def _probe_udp_with_builtin_payloads(self, ip: str, port: int) -> dict[str, Any] | None:
+        fallback_service: dict[str, Any] | None = None
+        for probe_name, payload in self._udp_builtin_probe_payloads(ip, port):
+            result = await self._send_udp_probe(ip, port, payload)
+            if result.state == "closed":
+                return self._udp_outcome(port, "closed", latency_ms=result.latency_ms, reason=result.reason, error=result.error)
+            if result.state != "responsive" or not result.payload:
+                continue
+            builtin = self._match_builtin_udp_signature(port, result.payload)
+            if builtin is not None:
+                metadata = dict(builtin.get("metadata") or {})
+                metadata["builtin_probe"] = probe_name
+                builtin["metadata"] = metadata
+                builtin["latency_ms"] = result.latency_ms
+                return self._udp_outcome(
+                    port,
+                    "identified",
+                    service=builtin,
+                    latency_ms=result.latency_ms,
+                    reason=f"builtin-probe:{probe_name}",
+                )
+            if fallback_service is None:
+                preview = self._udp_response_preview(result.payload)
+                fallback_service = self._build_udp_service_row(
+                    port,
+                    service=UDP_SERVICE_HINTS.get(port, PORT_SERVICE_HINTS.get(port, "unknown")),
+                    status="responsive",
+                    summary=preview or f"UDP response received from probe {probe_name}",
+                    banner=preview if preview and "\x00" not in preview else None,
+                    metadata={"builtin_probe": probe_name, "banner_preview": preview or None},
+                    latency_ms=result.latency_ms,
+                )
+        if fallback_service is None:
+            return None
+        return self._udp_outcome(
+            port,
+            "responsive",
+            service=fallback_service,
+            latency_ms=fallback_service.get("latency_ms"),
+            reason="responsive-builtin",
+        )
+
+    async def _send_udp_probe(self, ip: str, port: int, payload: bytes, *, wait_s: float | None = None) -> UdpProbeResult:
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        started = time.perf_counter()
+        try:
+            await loop.sock_connect(sock, (ip, port, 0, 0))
+            await loop.sock_sendall(sock, payload)
+            data = await asyncio.wait_for(loop.sock_recv(sock, TEXT_BANNER_LIMIT), timeout=max(wait_s or self.read_timeout, 0.5))
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            return UdpProbeResult(state="responsive", payload=data or None, latency_ms=latency_ms, reason="response")
+        except asyncio.TimeoutError:
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            return UdpProbeResult(state="no_response", latency_ms=latency_ms, reason="no-response")
+        except ConnectionRefusedError as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            return UdpProbeResult(state="closed", latency_ms=latency_ms, error=str(exc), reason="port-unreachable")
+        except OSError as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            if exc.errno in {errno.ECONNREFUSED, errno.ECONNRESET}:
+                return UdpProbeResult(state="closed", latency_ms=latency_ms, error=str(exc), reason="port-unreachable")
+            return UdpProbeResult(state="error", latency_ms=latency_ms, error=str(exc), reason=f"oserror-{exc.errno}")
+        finally:
+            sock.close()
+
     @staticmethod
     def _normalize_service_name(service: str) -> str:
         aliases = {
@@ -1921,6 +3175,188 @@ class ServiceIdentifier:
                 "latency_ms": latency_ms,
                 "device_hints": hints,
                 "device_hint": hints[0] if hints else None,
+            }
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    async def _probe_smtp(self, ip: str, port: int) -> dict[str, Any] | None:
+        started = time.perf_counter()
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host=ip, port=port, family=socket.AF_INET6),
+                timeout=self.connect_timeout,
+            )
+            try:
+                data = await asyncio.wait_for(reader.read(512), timeout=min(self.read_timeout, 1.0))
+            except asyncio.TimeoutError:
+                data = b""
+            if not data:
+                writer.write(b"EHLO gravity.local\r\n")
+                await asyncio.wait_for(writer.drain(), timeout=self.read_timeout)
+                data = await asyncio.wait_for(reader.read(1024), timeout=self.read_timeout)
+            if not data:
+                return None
+            banner = _normalize_whitespace(_decode_text(data))
+            if not banner.startswith("220") and "smtp" not in banner.lower() and "esmtp" not in banner.lower():
+                return None
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            metadata = {"banner": banner, "product": banner}
+            return {
+                "port": port,
+                "transport": "tcp",
+                "service": "smtp",
+                "status": "identified",
+                "summary": banner,
+                "banner": banner,
+                "metadata": metadata,
+                "latency_ms": latency_ms,
+                "device_hints": [],
+                "device_hint": None,
+            }
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    async def _probe_redis(self, ip: str, port: int) -> dict[str, Any] | None:
+        started = time.perf_counter()
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host=ip, port=port, family=socket.AF_INET6),
+                timeout=self.connect_timeout,
+            )
+            writer.write(b"PING\r\n")
+            await asyncio.wait_for(writer.drain(), timeout=self.read_timeout)
+            data = await asyncio.wait_for(reader.read(512), timeout=self.read_timeout)
+            if not data:
+                return None
+            banner = _normalize_whitespace(_decode_text(data))
+            lower = banner.lower()
+            if not (lower.startswith("+pong") or lower.startswith("-noauth") or lower.startswith("-err")):
+                return None
+            info_text = ""
+            try:
+                writer.write(b"INFO server\r\n")
+                await asyncio.wait_for(writer.drain(), timeout=self.read_timeout)
+                info_data = await asyncio.wait_for(reader.read(2048), timeout=min(self.read_timeout, 1.5))
+                info_text = _normalize_whitespace(_decode_text(info_data))
+            except Exception:
+                info_text = ""
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            metadata = {
+                "banner": banner,
+                "info": info_text or banner,
+                "product": "Redis",
+            }
+            summary = info_text.split("redis_version:", 1)[-1].split("\\r\\n", 1)[0] if "redis_version:" in info_text.lower() else banner
+            return {
+                "port": port,
+                "transport": "tcp",
+                "service": "redis",
+                "status": "identified",
+                "summary": summary,
+                "banner": banner,
+                "metadata": metadata,
+                "latency_ms": latency_ms,
+                "device_hints": [],
+                "device_hint": None,
+            }
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    async def _probe_mysql(self, ip: str, port: int) -> dict[str, Any] | None:
+        started = time.perf_counter()
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host=ip, port=port, family=socket.AF_INET6),
+                timeout=self.connect_timeout,
+            )
+            data = await asyncio.wait_for(reader.read(512), timeout=self.read_timeout)
+            parsed = _parse_mysql_handshake(data)
+            if not parsed:
+                return None
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            summary = f"{parsed['product']} {parsed['version']} (protocol {parsed['protocol_version']})"
+            return {
+                "port": port,
+                "transport": "tcp",
+                "service": "mysql",
+                "status": "identified",
+                "summary": summary,
+                "banner": parsed["banner"],
+                "metadata": parsed,
+                "latency_ms": latency_ms,
+                "device_hints": [],
+                "device_hint": None,
+            }
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    async def _probe_rtsp(self, ip: str, port: int) -> dict[str, Any] | None:
+        started = time.perf_counter()
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host=ip, port=port, family=socket.AF_INET6),
+                timeout=self.connect_timeout,
+            )
+            request = (
+                "OPTIONS * RTSP/1.0\r\n"
+                "CSeq: 1\r\n"
+                "User-Agent: gravity-service-identify/1.0\r\n\r\n"
+            ).encode()
+            writer.write(request)
+            await asyncio.wait_for(writer.drain(), timeout=self.read_timeout)
+            data = await asyncio.wait_for(reader.read(TEXT_BANNER_LIMIT), timeout=self.read_timeout)
+            parsed = _parse_rtsp_response(data)
+            if not parsed:
+                return None
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            metadata = {
+                "status_line": parsed["status_line"],
+                "server": parsed["headers"].get("server"),
+                "public": parsed["headers"].get("public"),
+            }
+            return {
+                "port": port,
+                "transport": "tcp",
+                "service": "rtsp",
+                "status": "identified",
+                "summary": parsed["status_line"],
+                "banner": parsed["status_line"],
+                "metadata": metadata,
+                "latency_ms": latency_ms,
+                "device_hints": [],
+                "device_hint": None,
             }
         except Exception:
             return None
@@ -2092,6 +3528,7 @@ class ServiceIdentifier:
         return {
             "ip": entry.get("ip"),
             "discovery": entry.get("discovery") or {},
+            "udp": entry.get("udp") or {},
             "services": entry.get("services") or [],
             "service_status_counts": entry.get("service_status_counts") or {},
             "device_profile": entry.get("device_profile"),
@@ -2101,109 +3538,126 @@ class ServiceIdentifier:
 
 
 def format_scan_report(scan_result: dict[str, Any], *, show_closed: bool = True) -> str:
-    started_at = scan_result.get("started_at") or _ts_now()
-    target_count = len(scan_result.get("results") or [])
+    lines = [format_scan_start(scan_result)]
     service_detection = bool(scan_result.get("service_detection", True))
-    lines = [
-        f"Starting Gravity Service Scan 1.0 at {started_at}",
-    ]
     for row in scan_result.get("results") or []:
-        ip = row.get("ip") or "<unknown>"
-        discovery = row.get("discovery") or {}
-        os_profile = row.get("os_profile") or {}
-        counts = discovery.get("counts") or {}
-        services = row.get("services") or []
-        observed = discovery.get("observed_ports") or []
-        service_by_port = {svc["port"]: svc for svc in services}
-        shown: list[dict[str, Any]] = []
-        shown_ports: set[int] = set()
-
-        for svc in services:
-            shown.append(
-                {
-                    "port": svc["port"],
-                    "state": "open",
-                    "service": _display_service_label(svc),
-                    "version": _service_version(svc),
-                    "latency_ms": svc.get("latency_ms"),
-                }
-            )
-            shown_ports.add(svc["port"])
-
-        if show_closed:
-            for item in observed:
-                if item.get("state") != "closed":
-                    continue
-                port = int(item["port"])
-                if port in shown_ports:
-                    continue
-                shown.append(
-                    {
-                        "port": port,
-                        "state": "closed",
-                        "service": "unknown",
-                        "version": "",
-                        "latency_ms": item.get("latency_ms"),
-                    }
-                )
-                shown_ports.add(port)
-
-        shown.sort(key=lambda item: item["port"])
-        up_latency = None
-        latencies = [item.get("latency_ms") for item in shown if item.get("latency_ms") is not None]
-        if latencies:
-            up_latency = min(latencies) / 1000.0
-
-        hidden = max(0, discovery.get("scanned_ports", 0) - len(shown))
-        hidden_label = ""
-        if counts.get("filtered", 0) and not counts.get("timeout", 0):
-            hidden_label = "filtered"
-        elif counts.get("timeout", 0) and not counts.get("filtered", 0):
-            hidden_label = "timeout"
-        elif counts.get("filtered", 0) or counts.get("timeout", 0):
-            hidden_label = "filtered/timeout"
-        elif counts.get("closed", 0) and not show_closed:
-            hidden_label = "closed"
-
-        lines.append(f"Gravity Service Scan report for {ip}")
-        if up_latency is not None:
-            lines.append(f"Host is up ({up_latency:.4f}s latency).")
-        else:
-            lines.append("Host is up.")
-        if os_profile.get("name"):
-            if os_profile.get("device_type"):
-                lines.append(f"Device type: {os_profile['device_type']}")
-            lines.append(
-                f"OS guess: {os_profile['name']} "
-                f"({float(os_profile.get('accuracy') or 0.0) * 100:.1f}%)"
-            )
-        if hidden and hidden_label:
-            lines.append(f"Not shown: {hidden} {hidden_label} ports")
-        if service_detection:
-            lines.append("PORT     STATE  SERVICE         VERSION")
-            for item in shown:
-                port_text = f"{item['port']}/tcp"
-                service = item["service"][:15]
-                version = item["version"]
-                lines.append(f"{port_text:<8} {item['state']:<6} {service:<15} {version}")
-            lines.append("")
-        else:
-            lines.append("OS-only fingerprint run; service probing skipped.")
-            lines.append("")
-
-    completed_at = scan_result.get("completed_at") or _ts_now()
-    started_ts = datetime.strptime(started_at, ISO_TS)
-    completed_ts = datetime.strptime(completed_at, ISO_TS)
-    elapsed = max(0.0, (completed_ts - started_ts).total_seconds())
-    lines.append("Service fingerprinting completed.")
-    lines.append(
-        f"Gravity Service Scan done: {target_count} IP address ({target_count} host up) scanned in {_format_duration(elapsed)}"
-    )
-    return "\n".join(lines)
+        lines.append(format_target_report(row, show_closed=show_closed, service_detection=service_detection))
+    lines.append(format_scan_footer(scan_result))
+    return "\n".join(line for line in lines if line)
 
 
 def format_nmap_report(scan_result: dict[str, Any], *, show_closed: bool = True) -> str:
     return format_scan_report(scan_result, show_closed=show_closed)
+
+
+def format_scan_start(scan_result: dict[str, Any]) -> str:
+    started_at = scan_result.get("started_at") or _ts_now()
+    return f"Starting Gravity Service Scan 1.0 at {started_at}"
+
+
+def format_target_report(
+    row: dict[str, Any],
+    *,
+    show_closed: bool = True,
+    service_detection: bool = True,
+) -> str:
+    ip = row.get("ip") or "<unknown>"
+    discovery = row.get("discovery") or {}
+    os_profile = row.get("os_profile") or {}
+    counts = discovery.get("counts") or {}
+    services = row.get("services") or []
+    observed = discovery.get("observed_ports") or []
+    shown: list[dict[str, Any]] = []
+    shown_ports: set[tuple[int, str]] = set()
+
+    for svc in services:
+        shown.append(
+            {
+                "port": svc["port"],
+                "transport": svc.get("transport", "tcp"),
+                "state": "open",
+                "service": _display_service_label(svc),
+                "version": _service_version(svc),
+                "latency_ms": svc.get("latency_ms"),
+            }
+        )
+        shown_ports.add((int(svc["port"]), str(svc.get("transport", "tcp"))))
+
+    if show_closed:
+        for item in observed:
+            if item.get("state") != "closed":
+                continue
+            port = int(item["port"])
+            if (port, "tcp") in shown_ports:
+                continue
+            shown.append(
+                {
+                    "port": port,
+                    "transport": "tcp",
+                    "state": "closed",
+                    "service": "unknown",
+                    "version": "",
+                    "latency_ms": item.get("latency_ms"),
+                }
+            )
+            shown_ports.add((port, "tcp"))
+
+    shown.sort(key=lambda item: (int(item["port"]), str(item.get("transport") or "tcp")))
+    up_latency = None
+    latencies = [item.get("latency_ms") for item in shown if item.get("latency_ms") is not None]
+    if latencies:
+        up_latency = min(latencies) / 1000.0
+
+    hidden = max(0, discovery.get("scanned_ports", 0) - len(shown))
+    hidden_label = ""
+    if counts.get("filtered", 0) and not counts.get("timeout", 0):
+        hidden_label = "filtered"
+    elif counts.get("timeout", 0) and not counts.get("filtered", 0):
+        hidden_label = "timeout"
+    elif counts.get("filtered", 0) or counts.get("timeout", 0):
+        hidden_label = "filtered/timeout"
+    elif counts.get("closed", 0) and not show_closed:
+        hidden_label = "closed"
+
+    lines = [f"Gravity Service Scan report for {ip}"]
+    if up_latency is not None:
+        lines.append(f"Host is up ({up_latency:.4f}s latency).")
+    else:
+        lines.append("Host is up.")
+    if os_profile.get("name"):
+        if os_profile.get("device_type"):
+            lines.append(f"Device type: {os_profile['device_type']}")
+        lines.append(
+            f"OS guess: {os_profile['name']} "
+            f"({float(os_profile.get('accuracy') or 0.0) * 100:.1f}%)"
+        )
+    if hidden and hidden_label:
+        lines.append(f"Not shown: {hidden} {hidden_label} ports")
+    if service_detection:
+        lines.append("PORT     STATE  SERVICE         VERSION")
+        for item in shown:
+            port_text = f"{item['port']}/{item.get('transport', 'tcp')}"
+            service = item["service"][:15]
+            version = item["version"]
+            lines.append(f"{port_text:<8} {item['state']:<6} {service:<15} {version}")
+    else:
+        lines.append("OS-only fingerprint run; service probing skipped.")
+    return "\n".join(lines)
+
+
+def format_scan_footer(scan_result: dict[str, Any]) -> str:
+    started_at = scan_result.get("started_at") or _ts_now()
+    completed_at = scan_result.get("completed_at") or _ts_now()
+    target_count = len(scan_result.get("results") or [])
+    started_ts = datetime.strptime(started_at, ISO_TS)
+    completed_ts = datetime.strptime(completed_at, ISO_TS)
+    elapsed = max(0.0, (completed_ts - started_ts).total_seconds())
+    return "\n".join(
+        [
+            "Service fingerprinting completed.",
+            f"Gravity Service Scan done: {target_count} IP address ({target_count} host up) scanned in {_format_duration(elapsed)}",
+        ]
+    )
 
 
 def _load_targets_from_args(args: argparse.Namespace) -> list[str]:
@@ -2218,10 +3672,15 @@ def _load_targets_from_args(args: argparse.Namespace) -> list[str]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="IPv6 TCP 服务探测器，使用本地指纹库做服务与 OS 识别。")
+    parser = argparse.ArgumentParser(description="IPv6 TCP/UDP 服务探测器，使用本地指纹库做服务与 OS 识别。")
     parser.add_argument("targets", nargs="*", help="一个或多个 IPv6 目标")
     parser.add_argument("-f", "--file", help="目标文件，每行一个 IPv6")
     parser.add_argument("-p", "--ports", default="22,80,81,443,8080,8082,8088,8090", help="端口列表，如 22,80,443 或 all")
+    parser.add_argument(
+        "--udp-ports",
+        default="udp-default",
+        help="UDP 端口列表，如 53,123；默认 udp-default，none 关闭，all 为 1-65535",
+    )
     parser.add_argument("--scan-scope", choices=["os", "service"], default="service", help="扫描范围：os=仅操作系统识别，service=操作系统识别+服务探测")
     parser.add_argument("--timing", choices=["auto", *sorted(TIMING_PRESETS)], default="auto", help="时序预设：auto/normal/aggressive")
     parser.add_argument("--connect-timeout", type=float, default=None, help="TCP 建连超时秒数")
@@ -2254,7 +3713,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.scan_scope == "os" and port_spec == parser.get_default("ports"):
             port_spec = "os-default"
         ports = ServiceIdentifier.parse_ports(port_spec)
-        timing = _resolve_timing_config(args, ports)
+        udp_ports, udp_report_no_response, udp_scan_mode = ServiceIdentifier.resolve_udp_ports(args.udp_ports)
+        if args.scan_scope != "service":
+            udp_ports = []
+            udp_report_no_response = False
+            udp_scan_mode = "none"
+        timing = _resolve_timing_config(args, ports, udp_ports)
         scanner = ServiceIdentifier(
             discovery_timeout=timing["discovery_timeout"],
             connect_timeout=timing["connect_timeout"],
@@ -2267,14 +3731,34 @@ def main(argv: list[str] | None = None) -> int:
             inter_port_delay_ms=timing["inter_port_delay_ms"],
             discovery_mode=args.discovery_mode,
         )
+        on_target_complete: Callable[[dict[str, Any]], None] | None = None
+        if not args.json:
+            print(format_scan_start({"started_at": _ts_now()}), flush=True)
+
+            def _stream_target_result(row: dict[str, Any]) -> None:
+                print("", flush=True)
+                print(
+                    format_target_report(
+                        row,
+                        show_closed=not args.hide_closed,
+                        service_detection=args.scan_scope == "service",
+                    ),
+                    flush=True,
+                )
+
+            on_target_complete = _stream_target_result
         result = scanner.identify_targets(
             targets,
             ports=ports,
+            udp_ports=udp_ports,
+            udp_report_no_response=udp_report_no_response,
+            udp_scan_mode=udp_scan_mode,
             max_workers=args.max_workers,
             task_id=args.task_id,
             resume=not args.no_resume,
             service_detection=args.scan_scope == "service",
             os_detection=True,
+            on_target_complete=on_target_complete,
         )
         if args.json_out:
             out_path = Path(args.json_out)
@@ -2282,7 +3766,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
-            print(format_scan_report(result, show_closed=not args.hide_closed))
+            print("", flush=True)
+            print(format_scan_footer(result))
         return 0
     except ServiceIdentifyError as exc:
         parser.error(str(exc))

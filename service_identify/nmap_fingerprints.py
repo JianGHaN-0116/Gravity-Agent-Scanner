@@ -374,10 +374,32 @@ class NmapServiceProbes:
                 result["cpes"].append(value)
         return result
 
-    def probes_for_port(self, port: int, *, limit: int = 8) -> list[NmapServiceProbe]:
-        selected = [probe for probe in self.probes if probe.protocol == "TCP" and (port in probe.ports or port in probe.sslports)]
+    def probes_for_port(self, port: int, *, protocol: str = "TCP", limit: int = 8) -> list[NmapServiceProbe]:
+        wanted_protocol = protocol.strip().upper() or "TCP"
+        fallback_names = (
+            {"NULL", "GenericLines", "GetRequest", "SSLSessionReq"}
+            if wanted_protocol == "TCP"
+            else {
+                "DNSStatusRequest",
+                "DNSVersionBindReq",
+                "NTPRequest",
+                "RPCCheck",
+                "Help",
+                "SIPOptions",
+                "SNMPv1public",
+                "SNMPv3GetRequest",
+                "LDAPSearchReqUDP",
+                "Kerberos",
+                "memcached",
+                "coap-request",
+                "OpenVPN",
+                "ipmi-rmcp",
+                "QUIC",
+            }
+        )
+        selected = [probe for probe in self.probes if probe.protocol == wanted_protocol and (port in probe.ports or port in probe.sslports)]
         if not selected:
-            selected = [probe for probe in self.probes if probe.protocol == "TCP" and probe.name in {"NULL", "GenericLines", "GetRequest", "SSLSessionReq"}]
+            selected = [probe for probe in self.probes if probe.protocol == wanted_protocol and probe.name in fallback_names]
         selected.sort(
             key=lambda probe: (
                 0 if (port in probe.ports or port in probe.sslports) else 1,
@@ -394,12 +416,22 @@ class NmapServiceProbes:
             expanded.append(probe)
             for fallback_name in probe.fallback:
                 fallback_probe = self.by_name.get(fallback_name)
-                if fallback_probe and fallback_probe.protocol == "TCP" and fallback_probe.name not in seen:
+                if fallback_probe and fallback_probe.protocol == wanted_protocol and fallback_probe.name not in seen:
                     seen.add(fallback_probe.name)
                     expanded.append(fallback_probe)
             if len(expanded) >= limit:
                 break
         return expanded[:limit]
+
+    def ports_for_protocol(self, protocol: str = "TCP") -> list[int]:
+        wanted_protocol = protocol.strip().upper() or "TCP"
+        ports: set[int] = set()
+        for probe in self.probes:
+            if probe.protocol != wanted_protocol:
+                continue
+            ports.update(port for port in probe.ports if 1 <= port <= 65535)
+            ports.update(port for port in probe.sslports if 1 <= port <= 65535)
+        return sorted(ports)
 
     def match_probe_response(self, probe: NmapServiceProbe, payload: bytes) -> dict[str, Any] | None:
         soft_candidate: dict[str, Any] | None = None

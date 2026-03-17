@@ -1,4 +1,4 @@
-use crate::models::{Batch, ScanResult, SubmitResultRequest};
+use crate::models::{scan_ports_from_csv, Batch, ScanResult, SubmitResultRequest};
 use crate::org_lookup::OrgLookup;
 use dashmap::DashMap;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
@@ -9,14 +9,25 @@ use std::time::Duration;
 use tokio::fs;
 use uuid::Uuid;
 
-// SQLite SQLITE_MAX_VARIABLE_NUMBER = 32766; each row uses 6 binds → max 5461 rows/INSERT
+// SQLite SQLITE_MAX_VARIABLE_NUMBER = 32766; each row uses 7 binds → max 4680 rows/INSERT
 const DB_WRITE_CHUNK_SIZE: usize = 500;
+
+fn alive_reason_priority(reason: &str) -> u8 {
+    match reason {
+        "ssh_banner" => 4,
+        "tcp_syn" => 3,
+        "icmp" => 2,
+        "udp" => 1,
+        _ => 0,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LeasedTaskBundle {
     pub lease_id: String,
     pub batch_id: String,
     pub targets: Vec<String>,
+    pub ports: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -53,7 +64,8 @@ impl Database {
                 alive_targets INTEGER DEFAULT 0,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 submitted_by TEXT NOT NULL DEFAULT 'unknown',
-                priority INTEGER NOT NULL DEFAULT 1
+                priority INTEGER NOT NULL DEFAULT 1,
+                scan_ports TEXT
             );
             "#,
         )
@@ -68,6 +80,9 @@ impl Database {
         .execute(&master_pool)
         .await;
         let _ = sqlx::query("ALTER TABLE batches ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
+            .execute(&master_pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE batches ADD COLUMN scan_ports TEXT")
             .execute(&master_pool)
             .await;
 
@@ -136,6 +151,7 @@ impl Database {
                 ip TEXT NOT NULL,
                 port INTEGER NOT NULL,
                 latency_ms INTEGER NOT NULL,
+                alive_reason TEXT NOT NULL DEFAULT 'tcp_syn',
                 org TEXT NOT NULL DEFAULT 'Unknown',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(batch_id, ip)
@@ -147,6 +163,7 @@ impl Database {
                 ip TEXT NOT NULL,
                 port INTEGER NOT NULL,
                 latency_ms INTEGER NOT NULL,
+                alive_reason TEXT NOT NULL DEFAULT 'tcp_syn',
                 org TEXT NOT NULL DEFAULT 'Unknown',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(batch_id, ip, port)
@@ -159,6 +176,16 @@ impl Database {
         )
         .execute(&pool)
         .await?;
+        let _ = sqlx::query(
+            "ALTER TABLE scan_results ADD COLUMN alive_reason TEXT NOT NULL DEFAULT 'tcp_syn'",
+        )
+        .execute(&pool)
+        .await;
+        let _ = sqlx::query(
+            "ALTER TABLE service_observations ADD COLUMN alive_reason TEXT NOT NULL DEFAULT 'tcp_syn'",
+        )
+        .execute(&pool)
+        .await;
 
         self.batch_pools.insert(batch_id.to_string(), pool.clone());
         Ok(pool)
@@ -167,7 +194,7 @@ impl Database {
     pub async fn create_batch(&self, batch: Batch) -> Result<(), sqlx::Error> {
         let _ = self.get_batch_pool(&batch.id).await?;
         sqlx::query(
-            "INSERT INTO batches (id, name, status, total_targets, scanned_targets, alive_targets, created_at, submitted_by, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO batches (id, name, status, total_targets, scanned_targets, alive_targets, created_at, submitted_by, priority, scan_ports) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&batch.id)
         .bind(&batch.name)
@@ -178,6 +205,7 @@ impl Database {
         .bind(batch.created_at)
         .bind(&batch.submitted_by)
         .bind(batch.priority)
+        .bind(&batch.scan_ports)
         .execute(&self.master_pool)
         .await?;
         Ok(())
@@ -285,9 +313,11 @@ impl Database {
 
         let outcome = async {
             let batch_row = sqlx::query(
-                "SELECT batch_id FROM scan_tasks
-                 WHERE (status = 'pending' OR (status = 'leased' AND lease_until < ?))
-                 ORDER BY priority DESC, created_at ASC
+                "SELECT st.batch_id, COALESCE(b.scan_ports, '') AS scan_ports
+                 FROM scan_tasks st
+                 LEFT JOIN batches b ON b.id = st.batch_id
+                 WHERE (st.status = 'pending' OR (st.status = 'leased' AND st.lease_until < ?))
+                 ORDER BY st.priority DESC, st.created_at ASC
                  LIMIT 1",
             )
             .bind(now_ts)
@@ -298,6 +328,7 @@ impl Database {
                 return Ok(None);
             };
             let batch_id: String = row.get("batch_id");
+            let scan_ports_raw: String = row.get("scan_ports");
             let lease_id = Uuid::new_v4().to_string();
 
             sqlx::query(
@@ -339,11 +370,13 @@ impl Database {
                 .into_iter()
                 .map(|r| r.get::<String, _>("target_ip"))
                 .collect::<Vec<_>>();
+            let ports = scan_ports_from_csv(Some(scan_ports_raw.as_str()));
 
             Ok(Some(LeasedTaskBundle {
                 lease_id,
                 batch_id,
                 targets,
+                ports,
             }))
         }
         .await;
@@ -405,6 +438,7 @@ impl Database {
                     res.ip.clone(),
                     res.port,
                     res.latency_ms,
+                    res.alive_reason.clone(),
                     org_lookup.lookup(&res.ip),
                 ));
             }
@@ -412,7 +446,7 @@ impl Database {
             for chunk in enriched_results.chunks(DB_WRITE_CHUNK_SIZE) {
                 let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT OR IGNORE INTO service_observations \
-                     (batch_id, agent_id, ip, port, latency_ms, org) ",
+                     (batch_id, agent_id, ip, port, latency_ms, alive_reason, org) ",
                 );
                 qb.push_values(chunk, |mut b, row| {
                     b.push_bind(&req.batch_id)
@@ -420,33 +454,44 @@ impl Database {
                         .push_bind(&row.0)
                         .push_bind(row.1)
                         .push_bind(row.2)
-                        .push_bind(&row.3);
+                        .push_bind(&row.3)
+                        .push_bind(&row.4);
                 });
                 let _ = qb.build().execute(&mut *tx).await?;
             }
 
             // 主机级汇聚：每个 IP 选择最低延迟端口（同延迟取较小端口）
-            let mut host_best = std::collections::HashMap::<String, (u16, i64, String)>::new();
-            for (ip, port, latency_ms, org) in &enriched_results {
+            let mut host_best =
+                std::collections::HashMap::<String, (u16, i64, String, String)>::new();
+            for (ip, port, latency_ms, alive_reason, org) in &enriched_results {
                 host_best
                     .entry(ip.clone())
                     .and_modify(|best| {
-                        if latency_ms < &best.1 || (latency_ms == &best.1 && port < &best.0) {
-                            *best = (*port, *latency_ms, org.clone());
+                        if latency_ms < &best.1
+                            || (latency_ms == &best.1
+                                && (alive_reason_priority(alive_reason)
+                                    > alive_reason_priority(best.2.as_str())
+                                    || (alive_reason_priority(alive_reason)
+                                        == alive_reason_priority(best.2.as_str())
+                                        && port < &best.0)))
+                        {
+                            *best = (*port, *latency_ms, alive_reason.clone(), org.clone());
                         }
                     })
-                    .or_insert((*port, *latency_ms, org.clone()));
+                    .or_insert((*port, *latency_ms, alive_reason.clone(), org.clone()));
             }
 
-            let host_rows: Vec<(String, u16, i64, String)> = host_best
+            let host_rows: Vec<(String, u16, i64, String, String)> = host_best
                 .into_iter()
-                .map(|(ip, (port, latency_ms, org))| (ip, port, latency_ms, org))
+                .map(|(ip, (port, latency_ms, alive_reason, org))| {
+                    (ip, port, latency_ms, alive_reason, org)
+                })
                 .collect();
             let mut inserted_hosts = 0i64;
             for chunk in host_rows.chunks(DB_WRITE_CHUNK_SIZE) {
                 let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT OR IGNORE INTO scan_results \
-                     (batch_id, agent_id, ip, port, latency_ms, org) ",
+                     (batch_id, agent_id, ip, port, latency_ms, alive_reason, org) ",
                 );
                 qb.push_values(chunk, |mut b, row| {
                     b.push_bind(&req.batch_id)
@@ -454,7 +499,8 @@ impl Database {
                         .push_bind(&row.0)
                         .push_bind(row.1)
                         .push_bind(row.2)
-                        .push_bind(&row.3);
+                        .push_bind(&row.3)
+                        .push_bind(&row.4);
                 });
                 let result = qb.build().execute(&mut *tx).await?;
                 inserted_hosts += result.rows_affected() as i64;

@@ -229,7 +229,7 @@
                         <i class="ph-duotone ph-file-cloud text-4xl text-cyber-dim mb-2"></i>
                         <p class="text-sm text-cyber-text" v-if="!uploading && !selectedFile">
                             <span class="text-cyber-primary font-bold">Click</span> or Drag File<br>
-                            <span class="text-xs text-cyber-dim">(IPv6 List, TXT/CSV)</span>
+                            <span class="text-xs text-cyber-dim">(IPv4/IPv6 List, TXT/CSV)</span>
                         </p>
                         <p class="text-sm text-cyber-primary font-bold" v-else-if="!uploading && selectedFile">
                             <i class="ph-bold ph-file-text mr-1"></i>{{ selectedFile.name }}
@@ -259,6 +259,13 @@
                                 @keyup.enter="submitUpload"
                             />
                         </div>
+                        <input
+                            v-model="customPorts"
+                            type="text"
+                            placeholder="TCP PORTS ONLY (optional, probes only these ports, e.g. 80,443,8080-8082)"
+                            class="bg-black/60 border border-cyber-border text-cyber-text text-xs font-mono px-3 py-2 rounded focus:outline-none focus:border-cyber-primary placeholder-cyber-dim"
+                            @keyup.enter="submitUpload"
+                        />
                         <div class="flex gap-2">
                             <button
                                 @click="submitUpload"
@@ -267,7 +274,7 @@
                                 <i class="ph-bold ph-lock-key"></i> VERIFY &amp; SUBMIT
                             </button>
                             <button
-                                @click="selectedFile = null; authUsername = ''; authPassword = ''"
+                                @click="selectedFile = null; authUsername = ''; authPassword = ''; customPorts = ''"
                                 class="bg-cyber-border/40 hover:bg-cyber-border text-cyber-dim border border-cyber-border text-xs px-3 py-2 rounded transition"
                                 title="Cancel"
                             >
@@ -316,6 +323,9 @@
                                 <div>
                                     <div class="text-[10px] text-cyber-dim uppercase">Total Targets</div>
                                     <div class="font-bold text-white">{{ formatNumber(batch.total_targets) }}</div>
+                                    <div class="text-[10px] text-cyber-dim mt-1">
+                                        TCP Ports: {{ batch.scan_ports || 'default' }}
+                                    </div>
                                 </div>
                                 <div class="flex items-end gap-3">
                                     <div class="text-right">
@@ -390,6 +400,7 @@
                 const selectedFile = ref(null);
                 const authUsername = ref('');
                 const authPassword = ref('');
+                const customPorts = ref('');
                 const startTime = Date.now();
                 const sessionTime = ref('00:00:00');
                 
@@ -496,12 +507,15 @@
 
                     const formData = new FormData();
                     formData.append('file', file);
+                    const params = new URLSearchParams();
+                    if (customPorts.value.trim()) params.set('ports', customPorts.value.trim());
 
                     // 将用户名密码编码为 Basic Auth header（内嵌于请求头，不进服务器日志）
                     const credentials = btoa(`${username}:${password}`);
 
                     try {
-                        const res = await fetch('/api/batch', {
+                        const uploadUrl = params.toString() ? `/api/batch?${params.toString()}` : '/api/batch';
+                        const res = await fetch(uploadUrl, {
                             method: 'POST',
                             headers: { 'Authorization': `Basic ${credentials}` },
                             body: formData
@@ -509,9 +523,13 @@
                         const data = await res.json();
                         
                         if (res.ok) {
-                            uploadStatus.value = 'Verified! Upload accepted. Processing in background.';
+                            const portLabel = (data.scan_ports && data.scan_ports.length)
+                                ? ` Ports=${data.scan_ports.join(',')}`
+                                : ' Ports=default';
+                            uploadStatus.value = `Verified! Upload accepted. Processing in background.${portLabel}`;
                             uploadStatusClass.value = 'text-cyber-primary border-cyber-primary bg-cyber-primary/10';
                             selectedFile.value = null;
+                            customPorts.value = '';
                             // 保留凭据以便 Stop / Download 使用
                             fetchBatches();
                         } else {
@@ -670,7 +688,7 @@
                 return {
                     agents, batches, uploading, uploadStatus, uploadStatusClass,
                     globalPPS, totalScanned, sessionTime, fileInput,
-                    selectedFile, authUsername, authPassword,
+                    selectedFile, authUsername, authPassword, customPorts,
                     formatNumber, formatDate, getProgress,
                     getAgentStatusColor, getAgentStatusText, getAgentStatusTextColor,
                     handleFileSelect, handleDrop, submitUpload,

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1.0" />
-<title>GravityAgent — IPv6 Intelligence</title>
+<title>GravityAgent — Dual-Stack Intelligence</title>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -174,7 +174,7 @@ input:checked+.slider::before{transform:translateX(16px)}
 <div id="auth-overlay">
   <div class="auth-card">
     <h1>⚡ GravityAgent</h1>
-    <p class="subtitle">IPv6 Intelligence Platform</p>
+    <p class="subtitle">IPv6 Intelligence + IPv4/IPv6 Scanner</p>
     <div class="auth-tabs">
       <div class="auth-tab active" onclick="switchAuthTab('login')">登 录</div>
       <div class="auth-tab" onclick="switchAuthTab('register')">注 册</div>
@@ -200,7 +200,7 @@ input:checked+.slider::before{transform:translateX(16px)}
 <!-- ══ MAIN APP ═══════════════════════════════════════════════ -->
 <div id="app">
   <aside class="sidebar">
-    <div class="logo"><h1>⚡ GravityAgent</h1><p>IPv6 Intelligence Platform</p></div>
+    <div class="logo"><h1>⚡ GravityAgent</h1><p>IPv6 Intelligence + Dual-Stack Scanner</p></div>
     <nav id="sidebar-nav">
       <div class="nav-item active" data-page="chat"><span>💬</span> AI 对话</div>
       <div class="nav-item" data-page="scan"><span>📡</span> 文件扫描</div>
@@ -225,7 +225,7 @@ input:checked+.slider::before{transform:translateX(16px)}
   <main class="main">
     <!-- Chat -->
     <section id="page-chat" class="page active">
-      <div class="ph"><h2>💬 AI 对话</h2><p>与 IPv6 Intelligence Agent 对话</p></div>
+      <div class="ph"><h2>💬 AI 对话</h2><p>与 GravityAgent 对话，支持 IPv6 情报分析与 IPv4/IPv6 扫描</p></div>
       <div style="display:flex;flex-direction:column;flex:1;overflow:hidden">
         <div class="chat-messages" id="chat-messages">
           <div class="bubble sys">欢迎！可询问：<em>获取 Cloudflare 存活地址</em> 或 <em>扫描 2001:db8::/32</em></div>
@@ -248,17 +248,21 @@ input:checked+.slider::before{transform:translateX(16px)}
 
     <!-- Scan -->
     <section id="page-scan" class="page">
-      <div class="ph"><h2>📡 文件扫描</h2><p>上传 IPv6 地址 / CIDR 前缀文本文件，提交 gravity-scanner 扫描</p></div>
+      <div class="ph"><h2>📡 文件扫描</h2><p>上传 IPv4/IPv6 地址或 CIDR 前缀文本文件，提交 gravity-scanner 扫描</p></div>
       <div class="pb">
         <div class="card">
           <div class="card-title">📁 上传地址文件</div>
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
             <span style="font-size:12px;color:var(--muted)">大小限制：<span id="size-limit-hint" style="color:#e3b341">—</span></span>
           </div>
+          <div class="form-group">
+            <label>指定 TCP 端口（可选，仅探测这些端口）</label>
+            <input type="text" id="scan-ports" placeholder="留空使用默认策略；指定后仅探测这些 TCP 端口；示例：80,443,8080-8082" />
+          </div>
           <div class="drop-zone" id="drop-zone">
             <input type="file" id="file-input" accept=".txt,.csv,.list,.text" />
             <div class="drop-icon">📂</div>
-            <div class="drop-text">拖拽文件到这里，或 <strong>点击选择文件</strong><br>支持 .txt / .csv，每行一个 IPv6 地址或 CIDR 前缀</div>
+            <div class="drop-text">拖拽文件到这里，或 <strong>点击选择文件</strong><br>支持 .txt / .csv，每行一个 IPv4/IPv6 地址或 CIDR 前缀</div>
           </div>
           <div id="file-info" style="display:none;margin-top:12px">
             <div class="alert alert-info" style="margin:0"><span>📄</span><span id="file-info-text"></span></div>
@@ -281,6 +285,8 @@ input:checked+.slider::before{transform:translateX(16px)}
               <div class="prog-label"><span>扫描进度</span><span id="prog-txt">0%</span></div>
               <div class="prog-bar"><div class="prog-fill" id="prog-fill" style="width:0"></div></div>
             </div>
+            <div style="margin-top:10px;font-size:12px;color:var(--muted)">扫描端口：<span id="st-ports">默认端口策略</span></div>
+            <div style="margin-top:6px;font-size:12px;color:var(--muted)">因 SSH 确认存活：<span id="st-ssh-alive">0</span></div>
             <div style="margin-top:11px;display:flex;gap:9px;align-items:center">
               <span id="batch-status-label" style="font-size:12px;color:var(--muted)"></span>
               <button class="btn btn-outline btn-sm" onclick="refreshStatus()" style="margin-left:auto">🔄 刷新</button>
@@ -810,6 +816,8 @@ async function uploadFile(){
   document.getElementById('scan-result-card').style.display='none';
   if(pollIv){clearInterval(pollIv);pollIv=null;}
   const form=new FormData();form.append('file',selFile);
+  const scanPorts=(document.getElementById('scan-ports').value||'').trim();
+  if(scanPorts)form.append('ports',scanPorts);
   try{
     const r=await fetch('/api/scan/upload',{method:'POST',body:form});
     const d=await r.json();
@@ -818,6 +826,8 @@ async function uploadFile(){
     const priHtml=d.priority>=100?'<span class="pri pri-high">高优先级</span>':'<span class="pri pri-low">标准优先级</span>';
     document.getElementById('upload-status').innerHTML='已入队 '+priHtml;
     document.getElementById('st-total').textContent=(d.submitted_count||0).toLocaleString();
+    document.getElementById('st-ports').textContent=(d.scan_ports&&d.scan_ports.length)?d.scan_ports.join(', '):'默认端口策略';
+    document.getElementById('st-ssh-alive').textContent='0';
     document.getElementById('scan-result-card').style.display='block';
     document.getElementById('scan-alert').innerHTML='';
     if(d.expand_notes&&d.expand_notes.length)setScanAlert('info','📌 '+d.expand_notes.join('；'));
@@ -844,6 +854,8 @@ async function refreshStatus(silent){
     document.getElementById('st-alive').textContent=(d.alive_targets||0).toLocaleString();
     document.getElementById('st-rate').textContent=(d.hit_rate||0).toFixed(2)+'%';
     document.getElementById('st-total').textContent=(d.total_targets||0).toLocaleString();
+    document.getElementById('st-ports').textContent=d.scan_ports||'默认端口策略';
+    document.getElementById('st-ssh-alive').textContent=(d.ssh_alive_targets||0).toLocaleString();
     const pg=d.progress||0;document.getElementById('prog-fill').style.width=pg+'%';document.getElementById('prog-txt').textContent=pg.toFixed(1)+'%';
     const st={completed:'✅ 扫描 finished',running:'🔄 扫描中',pending:'⏳ 等待中',failed:'❌ 失败',stopped:'⏹ 已停止'};
     document.getElementById('batch-status-label').textContent=(st[d.status]||d.status)+(d.created_at?'  ·  '+d.created_at:'');

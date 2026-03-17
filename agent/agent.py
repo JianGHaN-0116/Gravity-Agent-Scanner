@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-agent.py — IPv6 Intelligence Agent (LangChain / LangGraph 架构)
+agent.py — GravityAgent (LangChain / LangGraph 架构)
 
 框架 : LangGraph ReAct Agent  +  LangChain Tool Calling
 工具集:
   list_organizations      列出所有已知组织
   query_org_stats         查询指定组织的地址空间与扫描存活数
-  identify_devices_and_services 对目标 IPv6 做设备识别与服务探测
+  identify_devices_and_services 对目标 IP 做设备识别与服务探测
   mine_org_patterns_6graph  基于 6Graph 对组织存活地址做模式挖掘
   mine_org_patterns_6forest 基于 6Forest 对组织存活地址做模式挖掘
   mine_org_patterns_entropy_ip 基于 Entropy/IP 对组织存活地址做模式挖掘
@@ -15,7 +15,7 @@ agent.py — IPv6 Intelligence Agent (LangChain / LangGraph 架构)
   predict_org_candidates_entropy_ip 基于 Entropy/IP 生成候选地址
   predict_org_candidates_6sense 基于 6Sense 生成候选地址
   predict_candidates_from_file 从本地种子文件生成候选地址
-  submit_scan             将 IPv6 列表提交给 gravity-scanner 扫描
+  submit_scan             将 IPv4/IPv6 列表提交给 gravity-scanner 扫描
   get_batch_status        查询某批次的扫描进度
   get_alive_ips           获取某批次的存活 IP 列表
 """
@@ -26,6 +26,7 @@ import ipaddress
 import json
 import os
 import random
+import re
 import sqlite3
 import subprocess
 import sys
@@ -47,6 +48,7 @@ from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
+from dns_server_find import get_dns_discovery_manager
 from runtime_paths import agent_export_path, agent_temp_path, ensure_runtime_roots
 from service_identify import ServiceIdentifyError, ServiceIdentifier
 from sixforest import SixForestError, SixForestMiner
@@ -68,13 +70,14 @@ SCANNER_TIMEOUT  = 10.0
 PREDICTION_SCANNER_USER = "realtime"
 PREDICTION_SCANNER_PASSWORD = "realtime"
 LLM_HTTP_TIMEOUT_SEC = float(os.getenv("LLM_HTTP_TIMEOUT_SEC", "7200"))
+MAX_SCANNER_SCAN_PORTS = 64
 
 ensure_runtime_roots()
 
 # LLM 配置
-LLM_API_KEY  = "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"
-LLM_BASE_URL = "https://integrate.api.nvidia.com/v1"
-LLM_MODEL    = "z-ai/glm4.7"
+LLM_API_KEY  = "sk-cp-Kjf5d55fJBy7Vg9eMOysMUoKX8dhPQyKSwGwQNkSMJ6BuSdGzy7xwJVLhnCiRpiHSW1wCE2Pp12YRLVsHSjBgFrBvtmHjIyzUN6eg69XhgA-KNJWFY8855g"
+LLM_BASE_URL = "https://api.minimaxi.com/v1"
+LLM_MODEL    = "MiniMax-M2.5"
 
 # ─────────────────────────────────────────────────────────────
 # 底层辅助函数（被 Tool 调用，不直接暴露给 LLM）
@@ -84,6 +87,25 @@ def _load_org_mapping() -> dict:
     with open(ORG_MAPPING_FILE, encoding="utf-8") as f:
         raw = json.load(f)
     return {k: v for k, v in raw.items() if not k.startswith("_")}
+
+
+def _canonical_ip(ip_str: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(ip_str))
+    except ValueError:
+        return None
+
+
+def _normalize_ip_list(addrs: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in addrs:
+        ip = _canonical_ip(str(raw).strip())
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        out.append(ip)
+    return out
 
 
 def _open_ro(db_path: Path):
@@ -107,7 +129,7 @@ def _get_all_batches() -> list[dict]:
         return []
     with conn:
         rows = conn.execute(
-            "SELECT id, name, status, total_targets, scanned_targets, alive_targets, created_at "
+            "SELECT id, name, status, total_targets, scanned_targets, alive_targets, created_at, scan_ports "
             "FROM batches ORDER BY created_at DESC"
         ).fetchall()
     return [dict(r) for r in rows]
@@ -142,13 +164,71 @@ def _query_alive_ips_from_db(db_path: Path) -> list[str]:
             ).fetchall()
         else:
             rows = []
-    return [r["ip"] for r in rows if r["ip"]]
+    return _normalize_ip_list([r["ip"] for r in rows if r["ip"]])
+
+
+def _count_alive_reason_from_db(db_path: Path, reason: str) -> int:
+    conn = _open_ro(db_path)
+    if conn is None:
+        return 0
+    with conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "service_observations" in tables:
+            cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(service_observations)"
+                ).fetchall()
+            }
+            if "alive_reason" in cols:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT ip) AS cnt FROM service_observations WHERE alive_reason = ?",
+                    (reason,),
+                ).fetchone()
+                return int((row["cnt"] if row else 0) or 0)
+        if "scan_results" in tables:
+            cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(scan_results)"
+                ).fetchall()
+            }
+            if "alive_reason" in cols:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT ip) AS cnt FROM scan_results WHERE alive_reason = ?",
+                    (reason,),
+                ).fetchone()
+                return int((row["cnt"] if row else 0) or 0)
+    return 0
+
+
+def _count_alive_reason_in_batch(batch_id: str, reason: str = "ssh_banner") -> int:
+    db_path = _resolve_batch_db_path(batch_id)
+    if db_path is not None:
+        return _count_alive_reason_from_db(db_path, reason)
+
+    records = _scanner_api_get(f"/api/batch/{batch_id}/export", use_auth=True, timeout=15.0)
+    if not isinstance(records, list):
+        return 0
+    matched = {
+        str(row.get("ip") or "").strip()
+        for row in records
+        if isinstance(row, dict)
+        and str(row.get("alive_reason") or "").strip() == reason
+        and str(row.get("ip") or "").strip()
+    }
+    return len(matched)
 
 
 def _get_alive_ips_in_batch(batch_id: str) -> list[str]:
     txt = _scanner_api_get_text(f"/api/batch/{batch_id}/txt", use_auth=True)
     if txt:
-        lines = [line.strip() for line in txt.splitlines() if line.strip()]
+        lines = _normalize_ip_list(txt.splitlines())
         if lines:
             return list(dict.fromkeys(lines))
 
@@ -284,6 +364,50 @@ def _scanner_auth() -> tuple[str, str]:
     return SCANNER_USER, SCANNER_PASSWORD
 
 
+def _parse_scanner_ports_spec(spec: str) -> tuple[list[int], str | None]:
+    raw = (spec or "").strip()
+    if not raw:
+        return [], None
+
+    ports: list[int] = []
+    seen: set[int] = set()
+    tokens = [tok.strip() for tok in re.split(r"[\s,]+", raw) if tok.strip()]
+    if not tokens:
+        return [], None
+
+    for token in tokens:
+        if "-" in token:
+            start_raw, end_raw = token.split("-", 1)
+            try:
+                start = int(start_raw.strip())
+                end = int(end_raw.strip())
+            except ValueError:
+                return [], f"无效端口范围: {token}"
+            if start <= 0 or end <= 0 or start > 65535 or end > 65535:
+                return [], f"端口必须在 1-65535 之间: {token}"
+            lo, hi = (start, end) if start <= end else (end, start)
+            for port in range(lo, hi + 1):
+                if port not in seen:
+                    seen.add(port)
+                    ports.append(port)
+                    if len(ports) > MAX_SCANNER_SCAN_PORTS:
+                        return [], f"指定端口过多，最多允许 {MAX_SCANNER_SCAN_PORTS} 个"
+        else:
+            try:
+                port = int(token)
+            except ValueError:
+                return [], f"无效端口: {token}"
+            if port <= 0 or port > 65535:
+                return [], f"端口必须在 1-65535 之间: {token}"
+            if port not in seen:
+                seen.add(port)
+                ports.append(port)
+                if len(ports) > MAX_SCANNER_SCAN_PORTS:
+                    return [], f"指定端口过多，最多允许 {MAX_SCANNER_SCAN_PORTS} 个"
+
+    return ports, None
+
+
 def _scanner_api_get(path: str, use_auth: bool = False, timeout: float = SCANNER_TIMEOUT):
     try:
         auth = _scanner_auth() if use_auth else None
@@ -308,24 +432,81 @@ def _scanner_api_get_text(path: str, use_auth: bool = False, timeout: float = SC
         return None
 
 
-def _submit_batch_file(
+def _parse_submit_response_dict(resp: object) -> tuple[str | None, str | None]:
+    if isinstance(resp, dict):
+        batch_id = resp.get("batch_id")
+        if batch_id:
+            return str(batch_id), None
+        if resp.get("error"):
+            return None, f"Scanner 拒绝提交: {resp['error']}"
+    return None, None
+
+
+def _submit_batch_file_httpx(
     file_path: str,
     *,
     batch_name: str | None = None,
     auth: tuple[str, str] | None = None,
+    ports: list[int] | None = None,
 ) -> tuple[str | None, str | None]:
-    """
-    通过 curl 提交批次文件到 gravity-scanner。
-    scanner 的 /api/batch 会校验 Basic Auth，并在失败时返回 {"error": "..."}。
-    返回值：(batch_id, error_message)。
-    """
-    if not Path(file_path).is_file():
-        return None, f"提交文件不存在: {file_path}"
+    user, password = auth or _scanner_auth()
+    params: dict[str, str] | None = None
+    if batch_name or ports:
+        params = {}
+        if batch_name:
+            params["batch_name"] = batch_name
+        if ports:
+            params["ports"] = ",".join(str(port) for port in ports)
+    try:
+        with open(file_path, "rb") as f, httpx.Client(
+            timeout=httpx.Timeout(60.0, connect=5.0),
+            trust_env=False,
+        ) as client:
+            resp = client.post(
+                f"{SCANNER_API}/api/batch",
+                params=params,
+                auth=(user, password),
+                headers={"Accept": "application/json"},
+                files={"file": (Path(file_path).name, f, "text/plain")},
+            )
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
 
+        batch_id, error = _parse_submit_response_dict(payload)
+        if batch_id or error:
+            return batch_id, error
+
+        if resp.status_code >= 400:
+            detail = ""
+            if isinstance(payload, dict) and payload.get("error"):
+                detail = str(payload["error"])
+            else:
+                detail = (resp.text or "").strip() or f"HTTP {resp.status_code}"
+            return None, f"HTTP 提交失败: {detail}"
+    except Exception as exc:
+        return None, f"httpx 上传失败: {exc}"
+
+    return None, "HTTP 提交未返回可识别的 batch_id。"
+
+
+def _submit_batch_file_curl(
+    file_path: str,
+    *,
+    batch_name: str | None = None,
+    auth: tuple[str, str] | None = None,
+    ports: list[int] | None = None,
+) -> tuple[str | None, str | None]:
     user, password = auth or _scanner_auth()
     upload_url = f"{SCANNER_API}/api/batch"
+    query_parts = []
     if batch_name:
-        upload_url = f"{upload_url}?batch_name={quote(batch_name, safe='')}"
+        query_parts.append(f"batch_name={quote(batch_name, safe='')}")
+    if ports:
+        query_parts.append(f"ports={quote(','.join(str(port) for port in ports), safe='')}")
+    if query_parts:
+        upload_url = f"{upload_url}?{'&'.join(query_parts)}"
     cmd = [
         "curl", "-sS",
         "--connect-timeout", "5",
@@ -349,28 +530,62 @@ def _submit_batch_file(
     stdout = (result.stdout or "").strip()
     stderr = (result.stderr or "").strip()
 
+    payload = None
     if stdout:
         try:
-            resp = json.loads(stdout)
+            payload = json.loads(stdout)
         except json.JSONDecodeError:
-            resp = None
-    else:
-        resp = None
+            payload = None
 
-    if isinstance(resp, dict):
-        batch_id = resp.get("batch_id")
-        if batch_id:
-            return str(batch_id), None
-        if resp.get("error"):
-            return None, f"Scanner 拒绝提交: {resp['error']}"
+    batch_id, error = _parse_submit_response_dict(payload)
+    if batch_id or error:
+        return batch_id, error
 
     if result.returncode != 0:
         detail = stderr or stdout or f"curl exit code {result.returncode}"
         return None, f"curl 请求失败: {detail}"
-
     if stdout:
         return None, f"Scanner 返回无法识别的响应: {stdout}"
     return None, "Scanner 未返回内容，请检查服务日志。"
+
+
+def _submit_batch_file(
+    file_path: str,
+    *,
+    batch_name: str | None = None,
+    auth: tuple[str, str] | None = None,
+    ports: list[int] | None = None,
+) -> tuple[str | None, str | None]:
+    """
+    通过 HTTP multipart 提交批次文件到 gravity-scanner。
+    优先使用 httpx，失败时回退到 curl。
+    scanner 的 /api/batch 会校验 Basic Auth，并在失败时返回 {"error": "..."}。
+    返回值：(batch_id, error_message)。
+    """
+    if not Path(file_path).is_file():
+        return None, f"提交文件不存在: {file_path}"
+
+    batch_id, error = _submit_batch_file_httpx(
+        file_path,
+        batch_name=batch_name,
+        auth=auth,
+        ports=ports,
+    )
+    if batch_id:
+        return batch_id, None
+
+    curl_batch_id, curl_error = _submit_batch_file_curl(
+        file_path,
+        batch_name=batch_name,
+        auth=auth,
+        ports=ports,
+    )
+    if curl_batch_id:
+        return curl_batch_id, None
+
+    if error and curl_error:
+        return None, f"{error}；curl 回退也失败：{curl_error}"
+    return None, curl_error or error or "未知提交失败"
 
 
 def _format_prediction_batch_name(algo_name: str) -> str:
@@ -464,10 +679,10 @@ def _export_json(category: str, stem: str, *, prefix: str | None = None) -> Path
 
 def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[list[str], str]:
     """
-    将 IPv6 CIDR 前缀展开为扫描目标地址列表。
+    将 IPv4/IPv6 CIDR 前缀展开为扫描目标地址列表。
     策略：
-      - host_bits <= 16 (即 /112 及更精确)：全量枚举，最多 budget 条
-      - host_bits > 16：按步长采样，均匀覆盖整个地址空间，共 budget 条
+      - 可用地址数 <= budget：全量枚举
+      - 可用地址数 > budget：按步长采样，均匀覆盖整个地址空间，共 budget 条
     返回 (地址列表, 说明字符串)
     """
     try:
@@ -475,26 +690,37 @@ def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[lis
     except ValueError as e:
         return [], f"无效的前缀 '{prefix_str}': {e}"
 
-    if net.version != 6:
-        return [], f"'{prefix_str}' 不是 IPv6 前缀"
+    if budget <= 0:
+        return [], "budget 必须 > 0"
 
-    total     = net.num_addresses
-    net_int   = int(net.network_address)
-    host_bits = 128 - net.prefixlen
-
-    if total <= budget:
-        # 全量枚举（小网段）
-        targets = [str(ipaddress.IPv6Address(net_int + i)) for i in range(total)]
-        desc = f"全量展开 {prefix_str}，共 {total:,} 个地址"
+    if net.version == 4:
+        usable_offset = 0 if net.prefixlen >= 31 else 1
+        usable_total = int(net.num_addresses) if net.prefixlen >= 31 else max(0, int(net.num_addresses) - 2)
+        addr_ctor = ipaddress.IPv4Address
+        family = "IPv4"
     else:
-        # 按步长均匀采样
-        step = total // budget
+        usable_offset = 0
+        usable_total = int(net.num_addresses)
+        addr_ctor = ipaddress.IPv6Address
+        family = "IPv6"
+
+    if usable_total <= 0:
+        return [], f"{prefix_str} 无可扫描地址"
+
+    net_int = int(net.network_address) + usable_offset
+    host_bits = net.max_prefixlen - net.prefixlen
+
+    if usable_total <= budget:
+        targets = [str(addr_ctor(net_int + i)) for i in range(usable_total)]
+        desc = f"全量展开 {family} 网段 {prefix_str}，共 {usable_total:,} 个地址"
+    else:
+        step = max(1, usable_total // budget)
         targets = [
-            str(ipaddress.IPv6Address(net_int + i * step))
+            str(addr_ctor(net_int + i * step))
             for i in range(budget)
         ]
         desc = (
-            f"网段 {prefix_str} 共 2^{host_bits} 个地址，"
+            f"{family} 网段 {prefix_str} 共 2^{host_bits} 个地址，"
             f"按步长 {step:,} 采样 {budget:,} 个目标"
         )
     return targets, desc
@@ -1666,43 +1892,48 @@ def predict_candidates_from_file(
 
 @tool
 def submit_scan(
-    ipv6_list: Annotated[
+    target_list: Annotated[
         str,
-        "IPv6 地址列表（每行一个，支持混入 CIDR 网段行如 2001:da8::/32），或传入 '文件:<绝对路径>'"
+        "IP 地址列表（IPv4/IPv6，每行一个，支持混入 CIDR 网段如 2001:da8::/32 或 1.1.1.0/24），或传入 '文件:<绝对路径>'"
     ],
     cidr_budget: Annotated[int, "遇到 CIDR 行时每个网段最多展开多少个地址，默认 65536"] = 65536,
+    ports: Annotated[str, "可选：要扫描的 TCP 端口列表，支持 80,443,8080-8082 这种格式；指定后只探测这些 TCP 端口，留空则使用默认端口策略"] = "",
 ) -> str:
     """
-    将 IPv6 地址列表提交给 gravity-scanner Master 进行扫描。
+    将 IPv4/IPv6 地址列表提交给 gravity-scanner Master 进行扫描。
     支持三种输入格式（可混合）：
-      1. 逐行 IPv6 地址
-      2. CIDR 网段（如 2001:da8:7005::/48），会自动展开为目标地址
+      1. 逐行 IP 地址
+      2. CIDR 网段（如 2001:da8:7005::/48 或 192.0.2.0/24），会自动展开为目标地址
       3. '文件:<绝对路径>' 使用已有文件（文件中同样支持混合格式）
     返回 batch_id 以供后续调用 get_batch_status / get_alive_ips。
     """
     if _scanner_api_get("/api/stats") is None:
         return f"gravity-scanner Master 不可达（{SCANNER_API}），请先启动 Scanner。"
+    scan_ports, port_err = _parse_scanner_ports_spec(ports)
+    if port_err:
+        return port_err
 
     use_tmp = False
     expand_notes: list[str] = []
 
-    if ipv6_list.startswith("文件:"):
-        file_path = ipv6_list[3:].strip()
+    if target_list.startswith("文件:"):
+        file_path = target_list[3:].strip()
         if not Path(file_path).is_file():
             return f"文件不存在: {file_path}"
-        raw_lines = Path(file_path).read_text().splitlines()
-        # 文件中也支持 CIDR 行，展开后写临时文件
+        raw_lines = Path(file_path).read_text(encoding="utf-8", errors="ignore").splitlines()
         final_ips = _resolve_mixed_lines(raw_lines, cidr_budget, expand_notes)
-        if raw_lines and all('/' in l for l in raw_lines if l.strip()):
-            # 全是 CIDR，需要重新写临时文件
+        if not final_ips:
+            return "解析后无有效目标地址，请检查输入格式。"
+        normalized_raw = _normalize_ip_list(raw_lines)
+        if final_ips != normalized_raw:
             tmp_path = _make_temp_submission_file("submit_scan", final_ips)
             file_path = str(tmp_path)
             use_tmp = True
         count = len(final_ips)
     else:
-        raw_lines = [l.strip() for l in ipv6_list.splitlines() if l.strip()]
+        raw_lines = [l.strip() for l in target_list.splitlines() if l.strip()]
         if not raw_lines:
-            return "未提供任何 IPv6 地址或网段。"
+            return "未提供任何 IP 地址或网段。"
         final_ips = _resolve_mixed_lines(raw_lines, cidr_budget, expand_notes)
         if not final_ips:
             return "解析后无有效目标地址，请检查输入格式。"
@@ -1711,7 +1942,7 @@ def submit_scan(
         count = len(final_ips)
         use_tmp = True
 
-    batch_id, submit_error = _submit_batch_file(file_path)
+    batch_id, submit_error = _submit_batch_file(file_path, ports=scan_ports)
 
     if use_tmp:
         try:
@@ -1727,6 +1958,7 @@ def submit_scan(
         f"批次已创建！\n"
         f"batch_id  : {batch_id}\n"
         f"提交地址数: {count:,}\n"
+        f"扫描端口: {', '.join(str(port) for port in scan_ports) if scan_ports else '默认端口策略'}\n"
         f"{notes_str}\n"
         f"可调用 get_batch_status(batch_id) 轮询进度。"
     )
@@ -1740,12 +1972,13 @@ def _resolve_mixed_lines(
     """将混合了裸 IP 和 CIDR 的行列表解析为纯 IP 列表。"""
     result: list[str] = []
     seen: set[str] = set()
+    invalid_examples: list[str] = []
+    invalid_count = 0
     for line in lines:
         line = line.strip()
         if not line:
             continue
         if '/' in line:
-            # CIDR 网段
             ips, desc = _expand_prefix_to_targets(line, budget)
             notes.append(desc)
             for ip in ips:
@@ -1753,29 +1986,98 @@ def _resolve_mixed_lines(
                     seen.add(ip)
                     result.append(ip)
         else:
-            # 裸 IP 地址
-            if line not in seen:
-                seen.add(line)
-                result.append(line)
+            ip = _canonical_ip(line)
+            if not ip:
+                invalid_count += 1
+                if len(invalid_examples) < 5:
+                    invalid_examples.append(line)
+                continue
+            if ip not in seen:
+                seen.add(ip)
+                result.append(ip)
+    if invalid_count:
+        sample = f"，示例: {', '.join(invalid_examples)}" if invalid_examples else ""
+        notes.append(f"跳过 {invalid_count} 条无效地址{sample}")
     return result
 
 
-def _read_ipv6_lines_from_file(file_path: str) -> list[str]:
+def _read_ip_lines_from_file(file_path: str) -> list[str]:
     path = Path(file_path)
     if not path.is_file():
         return []
     lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    out: list[str] = []
+    return _normalize_ip_list(lines)
+
+
+def _read_ipv6_lines_from_file(file_path: str) -> list[str]:
+    return [ip for ip in _read_ip_lines_from_file(file_path) if ":" in ip]
+
+
+def _read_lines_from_file(file_path: str) -> list[str]:
+    path = Path(file_path)
+    if not path.is_file():
+        return []
+    return [
+        line.strip()
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if line.strip()
+    ]
+
+
+def _parse_dns_discovery_prefixes(prefixes: str) -> tuple[list[str], str | None]:
+    raw = (prefixes or "").strip()
+    if not raw:
+        return ["0.0.0.0/0"], None
+
+    if raw.startswith("文件:"):
+        file_path = raw[3:].strip()
+        if not Path(file_path).is_file():
+            return [], f"文件不存在: {file_path}"
+        lines = _read_lines_from_file(file_path)
+    else:
+        lines = []
+        for line in raw.replace(",", "\n").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            lines.extend(part.strip() for part in line.split() if part.strip())
+
+    if not lines:
+        return [], "未提供任何 IPv4 前缀。"
+
     seen: set[str] = set()
-    for raw in lines:
-        ip = _canonical_ipv6(raw.strip())
-        if not ip:
-            continue
-        if ip in seen:
-            continue
-        seen.add(ip)
-        out.append(ip)
-    return out
+    normalized: list[str] = []
+    for line in lines:
+        try:
+            net = ipaddress.ip_network(line, strict=False)
+        except ValueError as exc:
+            return [], f"无效 IPv4 前缀 '{line}': {exc}"
+        if net.version != 4:
+            return [], f"仅支持 IPv4 前缀，收到: {line}"
+        cidr = str(net)
+        if cidr not in seen:
+            seen.add(cidr)
+            normalized.append(cidr)
+    return normalized, None
+
+
+def _normalize_dns_stack_filter(stack_type: str) -> tuple[str | None, str | None]:
+    raw = (stack_type or "").strip().lower()
+    mapping = {
+        "": None,
+        "all": None,
+        "dual": "dual_stack",
+        "dual_stack": "dual_stack",
+        "双栈": "dual_stack",
+        "single": "single_stack",
+        "single_stack": "single_stack",
+        "单栈": "single_stack",
+        "unknown": "unknown",
+        "未知": "unknown",
+    }
+    if raw in mapping:
+        return mapping[raw], None
+    return None, f"不支持的 stack_type: {stack_type}，可用值: dual_stack, single_stack, unknown, all"
 
 
 def _parse_probe_targets(targets: str) -> tuple[list[str], str]:
@@ -1785,7 +2087,7 @@ def _parse_probe_targets(targets: str) -> tuple[list[str], str]:
 
     if raw.startswith("文件:"):
         file_path = raw[3:].strip()
-        return _read_ipv6_lines_from_file(file_path), f"file:{file_path}"
+        return _read_ip_lines_from_file(file_path), f"file:{file_path}"
 
     lower = raw.lower()
     if lower.startswith("batch:") or raw.startswith("批次:"):
@@ -1802,7 +2104,7 @@ def _parse_probe_targets(targets: str) -> tuple[list[str], str]:
     seen: set[str] = set()
     out: list[str] = []
     for chunk in chunks:
-        ip = _canonical_ipv6(chunk)
+        ip = _canonical_ip(chunk)
         if not ip or ip in seen:
             continue
         seen.add(ip)
@@ -1885,7 +2187,7 @@ def _render_os_identification_summary(
 def identify_operating_systems(
     targets: Annotated[
         str,
-        "目标输入：支持单个/多行 IPv6，或 'batch:<id>'，或 '文件:<绝对路径>'",
+        "目标输入：支持单个/多行 IPv4/IPv6，或 'batch:<id>'，或 '文件:<绝对路径>'",
     ],
     ports: Annotated[
         str,
@@ -1906,7 +2208,7 @@ def identify_operating_systems(
 
     probe_targets, source = _parse_probe_targets(targets)
     if not probe_targets:
-        return "未解析到可探测的 IPv6 目标。支持直接传 IP、多行列表、batch:<id> 或 文件:<绝对路径>。"
+        return "未解析到可探测的 IP 目标。支持直接传 IPv4/IPv6、多行列表、batch:<id> 或 文件:<绝对路径>。"
 
     total_targets = len(probe_targets)
     truncated = False
@@ -1965,7 +2267,7 @@ def identify_operating_systems(
 def identify_devices_and_services(
     targets: Annotated[
         str,
-        "目标输入：支持单个/多行 IPv6，或 'batch:<id>'，或 '文件:<绝对路径>'",
+        "目标输入：支持单个/多行 IPv4/IPv6，或 'batch:<id>'，或 '文件:<绝对路径>'",
     ],
     ports: Annotated[
         str,
@@ -1979,7 +2281,7 @@ def identify_devices_and_services(
     save_file: Annotated[bool, "是否将完整探测结果保存为 JSON 文件"] = True,
 ) -> str:
     """
-    对 IPv6 目标执行设备识别与服务探测。
+    对 IP 目标执行设备识别与服务探测。
     支持直接传 IP、多行目标、某个扫描批次的存活 IP，执行操作系统识别 + 全端口服务探测，
     输出开放端口、服务指纹、Banner/TLS/HTTP 信息和设备类型推断。
     """
@@ -1990,7 +2292,7 @@ def identify_devices_and_services(
 
     probe_targets, source = _parse_probe_targets(targets)
     if not probe_targets:
-        return "未解析到可探测的 IPv6 目标。支持直接传 IP、多行列表、batch:<id> 或 文件:<绝对路径>。"
+        return "未解析到可探测的 IP 目标。支持直接传 IPv4/IPv6、多行列表、batch:<id> 或 文件:<绝对路径>。"
 
     total_targets = len(probe_targets)
     truncated = False
@@ -2132,21 +2434,25 @@ def identify_devices_and_services(
 def submit_scan_prefix(
     prefixes: Annotated[
         str,
-        "IPv6 CIDR 前缀列表，每行一个，如：2001:da8:7005::/48\n2001:da8:700e::/48"
+        "IP CIDR 前缀列表（IPv4/IPv6），每行一个，如：2001:da8:7005::/48 或 192.0.2.0/24"
     ],
     budget: Annotated[
         int,
         "每个前缀最多展开多少个目标地址（默认 65536；小网段自动全量展开）"
     ] = 65536,
+    ports: Annotated[str, "可选：要扫描的 TCP 端口列表，支持 80,443,8080-8082；指定后只探测这些 TCP 端口，留空则使用默认端口策略"] = "",
 ) -> str:
     """
-    将一个或多个 IPv6 CIDR 网段展开为目标地址并提交给 gravity-scanner 扫描。
+    将一个或多个 IPv4/IPv6 CIDR 网段展开为目标地址并提交给 gravity-scanner 扫描。
     适合直接扫描某个组织的地址段，如 submit_scan_prefix('2001:da8:7005::/48')。
-    小网段（host 位 ≤16）全量枚举；大网段按均匀步长采样 budget 个地址。
+    小网段全量枚举；大网段按均匀步长采样 budget 个地址。
     返回 batch_id 以供后续查询进度。
     """
     if _scanner_api_get("/api/stats") is None:
         return f"gravity-scanner Master 不可达（{SCANNER_API}），请先启动 Scanner。"
+    scan_ports, port_err = _parse_scanner_ports_spec(ports)
+    if port_err:
+        return port_err
 
     prefix_list = [l.strip() for l in prefixes.splitlines() if l.strip()]
     if not prefix_list:
@@ -2170,7 +2476,7 @@ def submit_scan_prefix(
     tmp_path = _make_temp_submission_file("submit_prefix", all_ips)
     file_path = str(tmp_path)
 
-    batch_id, submit_error = _submit_batch_file(file_path)
+    batch_id, submit_error = _submit_batch_file(file_path, ports=scan_ports)
     try:
         os.unlink(file_path)
     except OSError:
@@ -2184,6 +2490,7 @@ def submit_scan_prefix(
         f"批次已创建！\n"
         f"batch_id  : {batch_id}\n"
         f"提交地址数: {len(all_ips):,}\n"
+        f"扫描端口: {', '.join(str(port) for port in scan_ports) if scan_ports else '默认端口策略'}\n"
         f"展开详情:\n{notes_str}\n"
         f"可调用 get_batch_status(batch_id) 轮询进度。"
     )
@@ -2205,12 +2512,16 @@ def get_batch_status(
         status_raw = str(b.get("status", "unknown"))
         status = status_raw.lower()
         if bid == batch_id or bid.startswith(batch_id):
+            scan_ports = str(b.get("scan_ports") or "").strip()
+            ssh_alive = _count_alive_reason_in_batch(str(b["id"]), "ssh_banner")
             return (
                 f"批次 {b['id']}\n"
                 f"状态    : {status_raw} ({status})\n"
                 f"总目标  : {b.get('total_targets', '?')}\n"
                 f"已扫描  : {b.get('scanned_targets', '?')}\n"
                 f"存活数  : {b.get('alive_targets', '?')}\n"
+                f"扫描端口: {scan_ports or '默认端口策略'}\n"
+                f"因 SSH 确认存活: {ssh_alive}\n"
                 f"创建时间: {b.get('created_at', '?')}"
             )
     return f"未找到 batch_id={batch_id}，请确认 ID 是否正确。"
@@ -2251,19 +2562,189 @@ def get_alive_ips(
     return "\n".join(msg_lines)
 
 
+@tool
+def start_dns_server_discovery(
+    prefixes: Annotated[
+        str,
+        "要探测的 IPv4 前缀列表，支持多行/逗号分隔 CIDR，留空默认扫描 0.0.0.0/0；也支持 '文件:<绝对路径>'",
+    ] = "0.0.0.0/0",
+    batch_size: Annotated[int, "每个 gravity-scanner 批次包含多少个 IPv4 地址，默认 65536"] = 65536,
+    inflight_limit: Annotated[int, "最多允许多少个 scanner 批次并行在途，默认 1"] = 1,
+    run_name: Annotated[str, "可选：本次自动化流程的名称"] = "",
+) -> str:
+    """
+    启动 DNS 服务器自动发现流程：
+    1. 将 IPv4 前缀切分为 gravity-scanner 批次进行扫描
+    2. 从扫描结果提取 IPv4 DNS 服务（port=53）
+    3. 对 IPv4 做 PTR 反查、AAAA 解析，并对 IPv6 发起 DNS 请求测试
+    4. 在独立 DB 中记录 dual_stack / single_stack / unknown 结果
+    """
+    if batch_size <= 0:
+        return "batch_size 必须 > 0。"
+    if inflight_limit <= 0:
+        return "inflight_limit 必须 > 0。"
+
+    prefix_list, err = _parse_dns_discovery_prefixes(prefixes)
+    if err:
+        return err
+
+    manager = get_dns_discovery_manager()
+    try:
+        run = manager.start_run(
+            prefixes=prefix_list,
+            name=run_name.strip() or None,
+            batch_size=batch_size,
+            inflight_limit=inflight_limit,
+            scanner_api=SCANNER_API,
+            scanner_user=SCANNER_USER,
+            scanner_password=SCANNER_PASSWORD,
+        )
+    except Exception as exc:
+        return f"启动 DNS 发现流程失败: {exc}"
+
+    return (
+        f"DNS 发现流程已启动。\n"
+        f"run_id        : {run.get('run_id', '')}\n"
+        f"name          : {run.get('name', '')}\n"
+        f"status        : {run.get('status', '')}\n"
+        f"prefixes      : {', '.join(run.get('prefixes', prefix_list))}\n"
+        f"batch_size    : {run.get('batch_size', batch_size):,}\n"
+        f"inflight_limit: {run.get('inflight_limit', inflight_limit)}\n"
+        f"scanner_api   : {SCANNER_API}\n"
+        f"结果会写入独立 DB: /home/mlnba4090/final/dns_server_find/dns_server_find.db\n"
+        f"可调用 get_dns_server_discovery_status('{run.get('run_id', '')}') 查看进度。"
+    )
+
+
+@tool
+def list_dns_server_discovery_runs(
+    limit: Annotated[int, "最多返回多少个最近 run，默认 10"] = 10,
+) -> str:
+    """列出最近的 DNS 服务器自动发现任务。"""
+    manager = get_dns_discovery_manager()
+    runs = manager.list_runs(limit=limit)
+    if not runs:
+        return "当前没有 DNS 发现任务。"
+
+    lines = ["最近的 DNS 发现任务："]
+    for run in runs:
+        lines.append(
+            f"- {run.get('run_id', '')} | {run.get('name', '')} | status={run.get('status', '')} | "
+            f"IPv4 DNS={int(run.get('dns_ipv4_found', 0) or 0):,} | "
+            f"dual={int(run.get('dual_stack_count', 0) or 0):,} | "
+            f"single={int(run.get('single_stack_count', 0) or 0):,} | "
+            f"updated={run.get('updated_at', '')}"
+        )
+    return "\n".join(lines)
+
+
+@tool
+def get_dns_server_discovery_status(
+    run_id: Annotated[str, "DNS 自动发现任务 ID，由 start_dns_server_discovery 返回"],
+) -> str:
+    """查询 DNS 服务器自动发现流程的当前状态与统计。"""
+    manager = get_dns_discovery_manager()
+    run = manager.get_run(run_id.strip())
+    if not run:
+        return f"未找到 DNS 发现任务: {run_id}"
+
+    prefixes = run.get("prefixes", [])
+    return (
+        f"DNS 发现任务 {run.get('run_id', '')}\n"
+        f"name              : {run.get('name', '')}\n"
+        f"status            : {run.get('status', '')}\n"
+        f"prefixes          : {', '.join(prefixes)}\n"
+        f"batch_size        : {int(run.get('batch_size', 0) or 0):,}\n"
+        f"inflight_limit    : {int(run.get('inflight_limit', 0) or 0)}\n"
+        f"submitted_targets : {int(run.get('submitted_targets', 0) or 0):,}\n"
+        f"processed_targets : {int(run.get('processed_targets', 0) or 0):,}\n"
+        f"scanner_batches   : {int(run.get('scanner_batches_completed', 0) or 0):,}/"
+        f"{int(run.get('scanner_batches_total', 0) or 0):,}\n"
+        f"dns_ipv4_found    : {int(run.get('dns_ipv4_found', 0) or 0):,}\n"
+        f"ptr_resolved      : {int(run.get('ptr_resolved', 0) or 0):,}\n"
+        f"ipv6_candidates   : {int(run.get('ipv6_candidates_found', 0) or 0):,}\n"
+        f"dual_stack        : {int(run.get('dual_stack_count', 0) or 0):,}\n"
+        f"single_stack      : {int(run.get('single_stack_count', 0) or 0):,}\n"
+        f"unknown           : {int(run.get('unknown_stack_count', 0) or 0):,}\n"
+        f"last_error        : {run.get('last_error', '') or '-'}\n"
+        f"updated_at        : {run.get('updated_at', '')}"
+    )
+
+
+@tool
+def get_dns_server_discovery_results(
+    run_id: Annotated[str, "DNS 自动发现任务 ID"],
+    stack_type: Annotated[str, "可选：dual_stack / single_stack / unknown / all"] = "all",
+    limit: Annotated[int, "最多展示多少条，默认 50"] = 50,
+    save_file: Annotated[bool, "是否将完整结果保存到 JSON 文件"] = False,
+) -> str:
+    """获取 DNS 服务器自动发现结果，可按 dual_stack / single_stack / unknown 过滤。"""
+    manager = get_dns_discovery_manager()
+    normalized_stack, err = _normalize_dns_stack_filter(stack_type)
+    if err:
+        return err
+
+    run = manager.get_run(run_id.strip())
+    if not run:
+        return f"未找到 DNS 发现任务: {run_id}"
+
+    rows = manager.get_results(run_id.strip(), stack_type=normalized_stack, limit=max(limit, 1))
+    if not rows:
+        label = normalized_stack or "all"
+        return f"任务 {run_id} 当前没有匹配 stack_type={label} 的结果。"
+
+    total_known = int(run.get("dns_ipv4_found", 0) or 0)
+    lines = [
+        f"DNS 发现结果: run_id={run_id}",
+        f"过滤条件: {normalized_stack or 'all'}",
+        f"当前任务累计 IPv4 DNS 服务器: {total_known:,}",
+        f"展示条数: {len(rows):,}",
+        "",
+    ]
+    for row in rows[:limit]:
+        lines.append(
+            f"- {row.get('ipv4', '')} | hostname={row.get('hostname', '') or '-'} | "
+            f"ipv4_dns={row.get('ipv4_dns_response_type', '') or row.get('ipv4_dns_query_status', '') or '-'} | "
+            f"stack={row.get('stack_type', '')} | ipv6={row.get('best_ipv6', '') or '-'} | "
+            f"ipv6_status={row.get('ipv6_test_status', '')} | "
+            f"alive_reason={row.get('alive_reason', '')} | "
+            f"reason={row.get('judgment_reason', '') or '-'}"
+        )
+
+    if save_file:
+        out_path = _export_json("dns_discovery", run_id[:12], prefix="dns_discovery")
+        out_path.write_text(
+            json.dumps(
+                {
+                    "run": run,
+                    "stack_type": normalized_stack or "all",
+                    "results": manager.get_results(run_id.strip(), stack_type=normalized_stack, limit=5000),
+                    "batches": manager.get_run_batches(run_id.strip(), limit=5000),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        lines.append("")
+        lines.append(f"✅ 完整结果已保存到: {out_path}")
+
+    return "\n".join(lines)
+
+
 # ─────────────────────────────────────────────────────────────
 # LangGraph ReAct Agent
 # ─────────────────────────────────────────────────────────────
 
-SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 GravityAgent。
-你可以使用以下工具帮助用户完成 IPv6 地址空间查询与扫描任务：
+SYSTEM_PROMPT = """你是一个专业的网络情报助手，名叫 GravityAgent。
+你擅长 IPv6 地址空间分析，同时可以使用 gravity-scanner 执行 IPv4/IPv6 扫描任务。
 
 工具说明：
 - list_organizations   : 列出所有可查询的组织
 - query_org_stats      : 查询某组织的 IPv6 地址空间大小与已扫描存活地址数（含前 20 条示例）
 - query_org_alive_ips  : 从 scanner 数据库直接获取某组织的完整存活地址列表，可保存到文件
-- identify_operating_systems : 对单个 IP、IP 列表或批次存活 IP 仅做操作系统识别，支持断点续扫
-- identify_devices_and_services : 对单个 IP、IP 列表或批次存活 IP 做操作系统识别 + 全端口服务探测，支持断点续扫
+- identify_operating_systems : 对单个 IPv4/IPv6、IP 列表或批次存活 IP 仅做操作系统识别，支持断点续扫
+- identify_devices_and_services : 对单个 IPv4/IPv6、IP 列表或批次存活 IP 做操作系统识别 + 全端口服务探测，支持断点续扫
 - mine_org_patterns_6graph : 使用 6Graph 对组织存活地址做模式挖掘
 - mine_org_patterns_6forest: 使用 6Forest 对组织存活地址做模式挖掘
 - mine_org_patterns_entropy_ip: 使用 Entropy/IP 对组织存活地址做模式挖掘
@@ -2272,14 +2753,21 @@ SYSTEM_PROMPT = """你是一个专业的 IPv6 网络情报助手，名叫 Gravit
 - predict_org_candidates_entropy_ip: 使用 Entropy/IP 直接生成候选 IPv6 地址
 - predict_org_candidates_6sense: 使用官方 6Sense 全流程直接生成候选 IPv6 地址
 - predict_candidates_from_file: 对本地种子文件直接做候选地址生成
-- submit_scan          : 提交 IPv6 地址列表（支持逐行裸 IP、CIDR 网段、混合或文件路径）
-- submit_scan_prefix   : 专门用于提交一个或多个 CIDR 网段进行扫描，支持自定义采样预算
+- submit_scan          : 提交 IPv4/IPv6 地址列表（支持逐行裸 IP、CIDR 网段、混合或文件路径）
+- submit_scan_prefix   : 专门用于提交一个或多个 IPv4/IPv6 CIDR 网段进行扫描，支持自定义采样预算
 - get_batch_status     : 查询扫描批次的当前进度
 - get_alive_ips        : 获取某批次扫描到的存活 IP 列表
+- start_dns_server_discovery : 启动 IPv4 DNS 服务器自动发现流程，并做 PTR/AAAA/IPv6 DNS 双栈判定
+- list_dns_server_discovery_runs : 列出最近的 DNS 自动发现流程
+- get_dns_server_discovery_status : 查询某个 DNS 自动发现流程的状态和统计
+- get_dns_server_discovery_results : 获取 DNS 自动发现结果，支持按 dual_stack / single_stack / unknown 过滤
 
 交互原则：
 1. 当用户询问某组织的存活地址时，优先调用 query_org_alive_ips 从 scanner 数据库直接查询。
 2. 当用户提供 CIDR 网段（含 '/' 的字符串）要求扫描时，调用 submit_scan_prefix；若用户提供混合输入则调用 submit_scan。
+2.1 当用户明确要求扫描指定端口时，必须把端口列表通过 submit_scan / submit_scan_prefix 的 ports 参数传入。
+2.2 当用户要求“探测 IPv4 DNS 服务器 / 找双栈 DNS / 判断 DNS 服务器单双栈”时，优先调用 start_dns_server_discovery，
+    然后根据需要调用 get_dns_server_discovery_status / get_dns_server_discovery_results。
 3. 当用户要求“模式挖掘/聚类地址规律”时，默认调用 mine_org_patterns_6graph；
    若用户明确要求 6Forest，则调用 mine_org_patterns_6forest；
    若用户明确要求 Entropy/IP（或 entropy-ip），则调用 mine_org_patterns_entropy_ip。
@@ -2339,6 +2827,10 @@ def build_agent():
         submit_scan_prefix,
         get_batch_status,
         get_alive_ips,
+        start_dns_server_discovery,
+        list_dns_server_discovery_runs,
+        get_dns_server_discovery_status,
+        get_dns_server_discovery_results,
     ]
 
     return create_react_agent(
@@ -2354,7 +2846,7 @@ def build_agent():
 
 BANNER = """\033[96m
 ╔══════════════════════════════════════════════════════════╗
-║       GravityAgent — IPv6 Intelligence Assistant         ║
+║    GravityAgent — IPv6 Intel + Dual-Stack Scanner        ║
 ║       LangGraph ReAct + GPT-4o  |  gravity-scanner       ║
 ╚══════════════════════════════════════════════════════════╝
 \033[0m输入 \033[93mq\033[0m 或 \033[93mexit\033[0m 退出。\n"""

@@ -25,6 +25,7 @@ const UPLOAD_ENQUEUE_CHUNK_SIZE: usize = 500;
 #[derive(Debug, Deserialize, Default)]
 struct UploadBatchParams {
     batch_name: Option<String>,
+    ports: Option<String>,
 }
 
 /// 从 Authorization: Basic <base64> 头中提取用户名和密码
@@ -159,6 +160,7 @@ async fn pull_task(
                     task_id: Some(bundle.lease_id),
                     batch_id: Some(bundle.batch_id),
                     targets: bundle.targets,
+                    ports: bundle.ports,
                 });
             }
             Ok(None) => {}
@@ -174,6 +176,7 @@ async fn pull_task(
                 task_id: None,
                 batch_id: None,
                 targets: vec![],
+                ports: vec![],
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -292,6 +295,25 @@ async fn upload_batch(
     }
 
     let priority = role.priority();
+    let custom_ports = match params
+        .ports
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(spec) => match parse_scan_ports_spec(spec) {
+            Ok(ports) => ports,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid ports: {}", err) })),
+                )
+                    .into_response()
+            }
+        },
+        None => Vec::new(),
+    };
+    let scan_ports = scan_ports_to_csv(&custom_ports);
     let batch_id = Uuid::new_v4().to_string();
     let batch_name = params
         .batch_name
@@ -311,18 +333,20 @@ async fn upload_batch(
         created_at: chrono::Utc::now().naive_utc(),
         submitted_by: submitted_by.clone(),
         priority,
+        scan_ports: scan_ports.clone(),
     };
     if let Err(e) = state.db.create_batch(batch).await {
         return Json(serde_json::json!({ "error": format!("DB Error: {}", e) })).into_response();
     }
 
     println!(
-        "📤 [Upload] {} ({}) 提交任务 batch={} priority={} name={}",
+        "📤 [Upload] {} ({}) 提交任务 batch={} priority={} name={} ports={}",
         submitted_by,
         role.label(),
         &batch_id[..8],
         priority,
-        batch_name
+        batch_name,
+        scan_ports.as_deref().unwrap_or("default")
     );
 
     println!("🔄 Start processing batch: {}", batch_id);
@@ -445,6 +469,7 @@ async fn upload_batch(
         "status": "processing",
         "submitted_by": submitted_by,
         "priority": priority,
+        "scan_ports": custom_ports,
         "total_ips": total_count,
         "targets_queued": queued_targets,
         "tasks_queued": task_generated_count,

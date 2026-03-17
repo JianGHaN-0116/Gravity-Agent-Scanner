@@ -109,6 +109,11 @@ def init_db():
                 created_at  TEXT DEFAULT (datetime('now','localtime'))
             );
             CREATE INDEX IF NOT EXISTS idx_chat_history_user ON chat_history(user_id, id);
+            CREATE TABLE IF NOT EXISTS dns_discovery_ownership (
+                run_id       TEXT PRIMARY KEY,
+                user_id      TEXT NOT NULL,
+                created_at   TEXT DEFAULT (datetime('now','localtime'))
+            );
         """)
     _ensure_admin_accounts()
 
@@ -254,7 +259,9 @@ def _build_agent(uid: str):
            am.mine_org_patterns_6graph, am.mine_org_patterns_6forest, am.mine_org_patterns_entropy_ip,
            am.predict_org_candidates_6graph, am.predict_org_candidates_6forest, am.predict_org_candidates_entropy_ip, am.predict_org_candidates_6sense,
            am.predict_candidates_from_file,
-           am.submit_scan,am.submit_scan_prefix,am.get_batch_status,am.get_alive_ips]
+           am.submit_scan,am.submit_scan_prefix,am.get_batch_status,am.get_alive_ips,
+           am.start_dns_server_discovery, am.list_dns_server_discovery_runs,
+           am.get_dns_server_discovery_status, am.get_dns_server_discovery_results]
     return create_react_agent(model=llm,tools=tools,prompt=am.SYSTEM_PROMPT)
 
 def _get_agent(uid: str):
@@ -274,13 +281,15 @@ _pq_lock  = threading.Lock()
 _pq_event = threading.Event()
 _pq_meta: dict[str,dict] = {}
 
-def _enqueue(uid: str, role: str, fpath: str, count: int) -> str:
+def _enqueue(uid: str, role: str, fpath: str, count: int, scan_ports: list[int] | None = None) -> str:
     token = secrets.token_hex(8)
     pri   = 100 if role=="admin" else 1
+    scan_ports = list(scan_ports or [])
     with _pq_lock:
-        heapq.heappush(_pq, (-pri, time.time(), token, uid, fpath))
+        heapq.heappush(_pq, (-pri, time.time(), token, uid, fpath, tuple(scan_ports)))
         _pq_meta[token] = {"status":"queued","user_id":uid,"priority":pri,
             "submitted_count":count,"batch_id":None,
+            "scan_ports": ",".join(str(p) for p in scan_ports),
             "error":"",
             "queued_at":datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     _pq_event.set()
@@ -293,10 +302,10 @@ def _scan_worker():
             with _pq_lock:
                 if not _pq: break
                 item = heapq.heappop(_pq)
-            _,_,token,uid,fpath = item
+            _,_,token,uid,fpath,scan_ports = item
             with _pq_lock:
                 if token in _pq_meta: _pq_meta[token]["status"]="submitting"
-            batch_id, submit_error = _do_submit(uid, fpath)
+            batch_id, submit_error = _do_submit(uid, fpath, list(scan_ports))
             try: os.unlink(fpath)
             except: pass
             with _pq_lock:
@@ -328,64 +337,15 @@ def _normalize_status(status: str) -> str:
         return s
     return "unknown"
 
-def _do_submit(uid: str, fpath: str) -> tuple[str|None, str|None]:
+def _do_submit(uid: str, fpath: str, scan_ports: list[int] | None = None) -> tuple[str|None, str|None]:
     if not Path(fpath).is_file():
         return None, f"提交文件不存在: {fpath}"
 
-    cfg = _get_cfg(uid)
-    base=cfg.get("scanner_api", DEFAULT_CONFIG["scanner_api"])
-    user=cfg.get("scanner_user", DEFAULT_CONFIG.get("scanner_user", SCANNER_USER_DEFAULT))
-    password=cfg.get("scanner_password", DEFAULT_CONFIG.get("scanner_password", SCANNER_PASSWORD_DEFAULT))
     try:
-        if not user:
-            user = SCANNER_USER_DEFAULT
-        if not password:
-            password = SCANNER_PASSWORD_DEFAULT
-    except Exception:
-        pass
-
-    cmd=[
-        "curl","-sS",
-        "--connect-timeout","5",
-        "--max-time","120",
-        "--retry","2",
-        "--retry-delay","1",
-        "--retry-connrefused",
-        "-H","Accept: application/json",
-        "-X","POST",
-        f"{base}/api/batch",
-        "-u",f"{user}:{password}",
-        "-F",f"file=@{fpath}",
-    ]
-    try:
-        r=subprocess.run(cmd,capture_output=True,text=True,timeout=60)
-    except subprocess.TimeoutExpired:
-        return None, "上传超时（60s）"
+        am = _configure_agent_runtime(uid)
+        return am._submit_batch_file(str(fpath), ports=scan_ports or None)
     except Exception as e:
-        return None, f"调用 curl 异常: {e}"
-
-    out=(r.stdout or "").strip()
-    err=(r.stderr or "").strip()
-
-    data=None
-    if out:
-        try:
-            data=json.loads(out)
-        except json.JSONDecodeError:
-            data=None
-
-    if isinstance(data,dict):
-        bid=data.get("batch_id")
-        if bid:
-            return str(bid), None
-        if data.get("error"):
-            return None, f"Scanner 拒绝提交: {data['error']}"
-
-    if r.returncode != 0:
-        return None, f"curl 请求失败: {err or out or f'exit {r.returncode}'}"
-    if out:
-        return None, f"Scanner 返回无法识别的响应: {out}"
-    return None, "Scanner 未返回内容"
+        return None, f"提交异常: {e}"
 
 def _get_batch_info(bid: str, cfg: dict|None=None) -> dict|None:
     data=_scanner_get("/api/batch", cfg)
@@ -1296,19 +1256,24 @@ def api_scan_upload():
     try:
         import agent as am
         am.SCANNER_API=cfg["scanner_api"]
+        ports_raw = (request.form.get("ports") or "").strip()
+        scan_ports, port_err = am._parse_scanner_ports_spec(ports_raw)
+        if port_err:
+            return jsonify({"error":port_err}),400
         raw=[l.strip() for l in open(str(upload_path)) if l.strip() and not l.startswith("#")]
         notes=[]; ips=am._resolve_mixed_lines(raw,65536,notes)
         if not ips:
-            return jsonify({"error":"文件中未找到有效的 IPv6 地址或 CIDR 行"}),400
+            return jsonify({"error":"文件中未找到有效的 IP 地址或 CIDR 行"}),400
         # 展开后的提交文件放临时目录，由 worker 提交后删除
         sub_path = str(agent_temp_path("web_scan_queue", suffix=".txt"))
         Path(sub_path).write_text("\n".join(ips) + "\n", encoding="utf-8")
         count=len(ips)
     except Exception as e:
         return jsonify({"error":f"文件解析失败: {e}"}),500
-    token=_enqueue(uid,role,sub_path,count)
+    token=_enqueue(uid,role,sub_path,count,scan_ports)
     return jsonify({"queue_token":token,"submitted_count":count,
         "expand_notes":notes[:10],"priority":100 if role=="admin" else 1,
+        "scan_ports": scan_ports,
         "max_size_mb": max_size//1024//1024})
 
 @app.route("/api/scan/queue/<token>")
@@ -1336,10 +1301,13 @@ def api_scan_status(batch_id):
         if not owned_ok and submitted_by != uid:
             return jsonify({"error":"无权限访问此批次"}),403
     t=info.get("total_targets",0) or 0; s=info.get("scanned_targets",0) or 0; a=info.get("alive_targets",0) or 0
+    ssh_alive = _count_alive_reason(batch_id, cfg, "ssh_banner")
     return jsonify({"batch_id":batch_id,"status":info.get("status","unknown"),
         "status_raw": info.get("status_raw", info.get("status", "")),
         "total_targets":t,"scanned_targets":s,"alive_targets":a,
         "submitted_by": info.get("submitted_by",""),
+        "scan_ports": str(info.get("scan_ports") or ""),
+        "ssh_alive_targets": ssh_alive,
         "hit_rate":round(a/t*100,2) if t else 0.0,
         "progress":round(s/t*100,1) if t else 0.0,"created_at":info.get("created_at","")})
 
@@ -1384,6 +1352,7 @@ def api_scan_batches():
                 "total_targets":t,"scanned_targets":b.get("scanned_targets",0),
                 "alive_targets":a,"hit_rate":round(a/t*100,2) if t else 0.0,
                 "created_at":b.get("created_at",""),
+                "scan_ports": str(b.get("scan_ports","") or ""),
                 "submitted_by":submitted_uid,
                 "submitted_name":submitted_name})
         return jsonify(result)
@@ -1394,11 +1363,11 @@ def api_scan_batches():
             if owned is not None:
                 ph=",".join("?"*len(owned)) if owned else "NULL"
                 rows=conn.execute(
-                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by "
+                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by,scan_ports "
                     f"FROM batches WHERE id IN ({ph}) ORDER BY created_at DESC LIMIT 50",list(owned)).fetchall()
             else:
                 rows=conn.execute(
-                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by "
+                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by,scan_ports "
                     "FROM batches ORDER BY created_at DESC LIMIT 50").fetchall()
             conn.close()
             result=[]
@@ -1419,6 +1388,120 @@ def api_scan_batches():
             return jsonify(result)
         except Exception as e: return jsonify({"error":str(e)}),500
     return jsonify([])
+
+
+def _dns_run_owned_by_user(run_id: str, user_id: str) -> bool:
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM dns_discovery_ownership WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+    return bool(row and row["user_id"] == user_id)
+
+
+@app.route("/api/dns_discovery/start", methods=["POST"])
+@login_required
+def api_dns_discovery_start():
+    cfg = _get_cfg(g.user["user_id"])
+    if _scanner_get("/api/stats", cfg) is None:
+        return jsonify({"error":f"Scanner 不可达 ({cfg['scanner_api']})，请先启动 gravity-scanner"}),503
+
+    payload = request.get_json(silent=True) or {}
+    prefixes_raw = str(payload.get("prefixes") or "").strip()
+    batch_size = int(payload.get("batch_size") or 65536)
+    inflight_limit = int(payload.get("inflight_limit") or 1)
+    run_name = str(payload.get("run_name") or "").strip()
+
+    try:
+        import agent as am
+        from dns_server_find import get_dns_discovery_manager
+
+        prefix_list, err = am._parse_dns_discovery_prefixes(prefixes_raw)
+        if err:
+            return jsonify({"error": err}), 400
+
+        manager = get_dns_discovery_manager()
+        run = manager.start_run(
+            prefixes=prefix_list,
+            name=run_name or None,
+            batch_size=batch_size,
+            inflight_limit=inflight_limit,
+            scanner_api=cfg["scanner_api"],
+            scanner_user=cfg.get("scanner_user", SCANNER_USER_DEFAULT),
+            scanner_password=cfg.get("scanner_password", SCANNER_PASSWORD_DEFAULT),
+        )
+        with _db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO dns_discovery_ownership(run_id,user_id) VALUES(?,?)",
+                (run["run_id"], g.user["user_id"]),
+            )
+        return jsonify(run)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"启动 DNS 发现流程失败: {exc}"}), 500
+
+
+@app.route("/api/dns_discovery/runs")
+@login_required
+def api_dns_discovery_runs():
+    limit = int(request.args.get("limit", 20) or 20)
+    try:
+        from dns_server_find import get_dns_discovery_manager
+
+        runs = get_dns_discovery_manager().list_runs(limit=limit)
+        if g.user["role"] != "admin":
+            uid = g.user["user_id"]
+            runs = [run for run in runs if _dns_run_owned_by_user(run.get("run_id", ""), uid)]
+        return jsonify(runs)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/dns_discovery/run/<run_id>")
+@login_required
+def api_dns_discovery_run(run_id: str):
+    try:
+        from dns_server_find import get_dns_discovery_manager
+
+        manager = get_dns_discovery_manager()
+        run = manager.get_run(run_id)
+        if not run:
+            return jsonify({"error": f"未找到 DNS 发现任务 {run_id}"}), 404
+        if g.user["role"] != "admin" and not _dns_run_owned_by_user(run_id, g.user["user_id"]):
+            return jsonify({"error":"无权限访问此任务"}),403
+        run["batches"] = manager.get_run_batches(run_id, limit=200)
+        return jsonify(run)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/dns_discovery/run/<run_id>/results")
+@login_required
+def api_dns_discovery_results(run_id: str):
+    stack_type = (request.args.get("stack_type") or "").strip()
+    limit = int(request.args.get("limit", 200) or 200)
+    try:
+        import agent as am
+        from dns_server_find import get_dns_discovery_manager
+
+        if g.user["role"] != "admin" and not _dns_run_owned_by_user(run_id, g.user["user_id"]):
+            return jsonify({"error":"无权限访问此任务"}),403
+
+        normalized_stack, err = am._normalize_dns_stack_filter(stack_type)
+        if err:
+            return jsonify({"error": err}), 400
+
+        manager = get_dns_discovery_manager()
+        run = manager.get_run(run_id)
+        if not run:
+            return jsonify({"error": f"未找到 DNS 发现任务 {run_id}"}), 404
+        return jsonify({
+            "run": run,
+            "results": manager.get_results(run_id, stack_type=normalized_stack, limit=limit),
+        })
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
 
 @app.route("/api/scanner/health")
 def api_scanner_health():
@@ -1667,6 +1750,90 @@ def _get_alive_ips_local(batch_id: str) -> list:
         return [r["ip"] for r in rows if r["ip"]]
     except Exception:
         return []
+
+
+def _count_alive_reason_local(batch_id: str, reason: str = "ssh_banner") -> int:
+    db_path = BATCH_DB_DIR / f"batch_{batch_id}.db"
+    if not db_path.exists():
+        candidates = list(BATCH_DB_DIR.glob(f"batch_{batch_id[:8]}*.db")) if BATCH_DB_DIR.exists() else []
+        if not candidates:
+            return 0
+        db_path = candidates[0]
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "service_observations" in tables:
+            cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(service_observations)"
+                ).fetchall()
+            }
+            if "alive_reason" in cols:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT ip) AS cnt FROM service_observations WHERE alive_reason = ?",
+                    (reason,),
+                ).fetchone()
+                conn.close()
+                return int((row["cnt"] if row else 0) or 0)
+        if "scan_results" in tables:
+            cols = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(scan_results)"
+                ).fetchall()
+            }
+            if "alive_reason" in cols:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT ip) AS cnt FROM scan_results WHERE alive_reason = ?",
+                    (reason,),
+                ).fetchone()
+                conn.close()
+                return int((row["cnt"] if row else 0) or 0)
+        conn.close()
+    except Exception:
+        return 0
+    return 0
+
+
+def _count_alive_reason(batch_id: str, cfg: dict | None = None, reason: str = "ssh_banner") -> int:
+    local_db_path = BATCH_DB_DIR / f"batch_{batch_id}.db"
+    if not local_db_path.exists():
+        candidates = list(BATCH_DB_DIR.glob(f"batch_{batch_id[:8]}*.db")) if BATCH_DB_DIR.exists() else []
+        local_db_path = candidates[0] if candidates else None
+    if local_db_path is not None:
+        return _count_alive_reason_local(batch_id, reason)
+
+    cfg = cfg or DEFAULT_CONFIG
+    base = cfg.get("scanner_api", DEFAULT_CONFIG["scanner_api"])
+    scanner_user = cfg.get("scanner_user", DEFAULT_CONFIG.get("scanner_user", SCANNER_USER_DEFAULT))
+    scanner_password = cfg.get("scanner_password", DEFAULT_CONFIG.get("scanner_password", SCANNER_PASSWORD_DEFAULT))
+    try:
+        with httpx.Client(trust_env=False, timeout=15) as c:
+            r = c.get(
+                f"{base}/api/batch/{batch_id}/export",
+                auth=(scanner_user, scanner_password),
+            )
+        if r.status_code != 200:
+            return 0
+        rows = r.json()
+        if not isinstance(rows, list):
+            return 0
+        return len({
+            str(row.get("ip") or "").strip()
+            for row in rows
+            if isinstance(row, dict)
+            and str(row.get("alive_reason") or "").strip() == reason
+            and str(row.get("ip") or "").strip()
+        })
+    except Exception:
+        return 0
 
 @app.route("/api/scan/queue_list")
 @admin_required
