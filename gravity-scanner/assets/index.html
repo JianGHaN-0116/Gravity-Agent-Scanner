@@ -289,49 +289,89 @@
                 </div>
 
                 <div class="glass-panel rounded-lg flex-grow flex flex-col overflow-hidden">
-                    <div class="p-4 border-b border-cyber-border bg-white/5 flex justify-between items-center">
-                        <h3 class="font-bold flex items-center gap-2 text-white">
-                            <i class="ph-bold ph-list-dashes"></i> ACTIVE BATCHES
-                        </h3>
-                        <button 
-                            @click="emergencyStop" 
-                            class="bg-cyber-danger/20 hover:bg-cyber-danger/40 text-cyber-danger border border-cyber-danger/50 text-[10px] px-3 py-1 rounded font-bold transition flex items-center gap-1"
-                            title="Clear queue and stop all running tasks"
-                        >
-                            <i class="ph-bold ph-stop-circle"></i> CLEAR QUEUE
-                        </button>
+                    <div class="p-4 border-b border-cyber-border bg-white/5 flex flex-col gap-3">
+                        <div class="flex justify-between items-center gap-3">
+                            <div class="flex items-center gap-3">
+                                <h3 class="font-bold flex items-center gap-2 text-white">
+                                    <i class="ph-bold ph-activity"></i> CURRENT TASKS
+                                </h3>
+                                <span class="text-[10px] px-2 py-1 rounded-full border border-cyber-primary/40 bg-cyber-primary/10 text-cyber-primary font-mono">
+                                    LIVE · 2s
+                                </span>
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <button
+                                    @click="showQueuedDrawer = true"
+                                    class="bg-cyber-secondary/10 hover:bg-cyber-secondary/20 text-cyber-secondary border border-cyber-secondary/40 text-[10px] px-3 py-1.5 rounded font-bold transition flex items-center gap-1"
+                                    :title="`Queued scans: ${queuedBatches.length}`"
+                                >
+                                    <i class="ph-bold ph-sidebar-simple"></i>
+                                    QUEUED
+                                    <span class="px-1.5 py-0.5 rounded bg-cyber-secondary/20 border border-cyber-secondary/30">{{ queuedBatches.length }}</span>
+                                </button>
+                                <button 
+                                    @click="emergencyStop" 
+                                    class="bg-cyber-danger/20 hover:bg-cyber-danger/40 text-cyber-danger border border-cyber-danger/50 text-[10px] px-3 py-1.5 rounded font-bold transition flex items-center gap-1"
+                                    title="Clear queue and stop all running tasks"
+                                >
+                                    <i class="ph-bold ph-stop-circle"></i> CLEAR QUEUE
+                                </button>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2">
+                            <div class="bg-black/30 border border-cyber-border rounded p-2">
+                                <div class="text-[10px] text-cyber-dim uppercase">Running Now</div>
+                                <div class="text-xl font-bold text-cyber-primary">{{ currentBatches.length }}</div>
+                            </div>
+                            <div class="bg-black/30 border border-cyber-border rounded p-2">
+                                <div class="text-[10px] text-cyber-dim uppercase">Queued</div>
+                                <div class="text-xl font-bold text-cyber-secondary">{{ queuedBatches.length }}</div>
+                            </div>
+                            <div class="bg-black/30 border border-cyber-border rounded p-2">
+                                <div class="text-[10px] text-cyber-dim uppercase">Finished</div>
+                                <div class="text-xl font-bold text-green-400">{{ finishedBatches.length }}</div>
+                            </div>
+                        </div>
                     </div>
                     <div class="overflow-y-auto flex-grow p-2 space-y-2">
-                        <div v-for="batch in batches" :key="batch.id" class="bg-black/40 border border-cyber-border p-3 rounded hover:border-cyber-dim transition cursor-pointer relative group">
+                        <div v-for="batch in currentBatches" :key="batch.id" class="bg-black/40 border border-cyber-border p-3 rounded hover:border-cyber-primary/50 transition cursor-pointer relative group">
                             
                             <div class="flex justify-between items-start mb-2">
-                                <span class="text-xs font-mono text-cyber-secondary truncate w-32" :title="batch.id">{{ batch.id.split('-')[0] }}...</span>
+                                <div class="min-w-0">
+                                    <div class="text-xs font-semibold text-white truncate max-w-[16rem]" :title="batch.name || batch.id">{{ batch.name || 'Unnamed batch' }}</div>
+                                    <span class="text-[10px] font-mono text-cyber-secondary truncate inline-block max-w-[12rem]" :title="batch.id">{{ shortBatchId(batch.id) }}</span>
+                                </div>
                                 <div class="flex gap-2 flex-wrap justify-end">
                                     <span v-if="batch.priority >= 100" class="text-[10px] bg-yellow-900/30 text-yellow-400 px-1.5 py-0.5 rounded border border-yellow-800 font-bold">ADMIN</span>
                                     <span v-else class="text-[10px] bg-blue-900/30 text-blue-400 px-1.5 py-0.5 rounded border border-blue-800">USER</span>
                                     <span class="text-[10px] bg-cyber-border/80 text-cyber-dim px-1.5 py-0.5 rounded" :title="'Submitted by: ' + batch.submitted_by">
                                         <i class="ph-bold ph-user"></i> {{ batch.submitted_by }}
                                     </span>
-                                    <span v-if="batch.status === 'Stopped'" class="text-[10px] bg-red-900/30 text-red-400 px-1.5 py-0.5 rounded border border-red-900">STOPPED</span>
-                                    <span v-else-if="batch.status === 'Completed'" class="text-[10px] bg-green-900/30 text-green-400 px-1.5 py-0.5 rounded border border-green-800">DONE</span>
-                                    <span v-else class="text-[10px] bg-cyber-primary/20 text-cyber-primary px-1.5 py-0.5 rounded border border-cyber-primary/30 animate-pulse">RUNNING</span>
+                                    <span class="text-[10px] bg-cyber-primary/20 text-cyber-primary px-1.5 py-0.5 rounded border border-cyber-primary/30 animate-pulse">RUNNING</span>
                                     <span class="text-[10px] bg-cyber-border px-1.5 py-0.5 rounded text-cyber-text">{{ formatDate(batch.created_at) }}</span>
                                 </div>
                             </div>
 
-                            <div class="flex justify-between items-end">
+                            <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 items-end">
                                 <div>
-                                    <div class="text-[10px] text-cyber-dim uppercase">Total Targets</div>
-                                    <div class="font-bold text-white">{{ formatNumber(batch.total_targets) }}</div>
+                                    <div class="text-[10px] text-cyber-dim uppercase">Progress</div>
+                                    <div class="font-bold text-white">{{ getProgress(batch).toFixed(1) }}%</div>
                                     <div class="text-[10px] text-cyber-dim mt-1">
-                                        TCP Ports: {{ batch.scan_ports || 'default' }}
+                                        {{ formatNumber(batch.scanned_targets || 0) }} / {{ formatNumber(batch.total_targets || 0) }}
                                     </div>
                                 </div>
-                                <div class="flex items-end gap-3">
-                                    <div class="text-right">
-                                        <div class="text-[10px] text-cyber-primary uppercase font-bold tracking-wider">Alive Found</div>
-                                        <div class="font-bold text-2xl text-cyber-primary neon-text">{{ formatNumber(batch.alive_targets || 0) }}</div>
+                                <div>
+                                    <div class="text-[10px] text-cyber-dim uppercase">Queued / Leased</div>
+                                    <div class="font-bold text-white">{{ formatNumber(batch.pending_tasks || 0) }} / {{ formatNumber(batch.leased_tasks || 0) }}</div>
+                                    <div class="text-[10px] text-cyber-dim mt-1">
+                                        Ports: {{ batch.scan_ports || 'default' }}
                                     </div>
+                                </div>
+                                <div>
+                                    <div class="text-[10px] text-cyber-primary uppercase font-bold tracking-wider">Alive Found</div>
+                                    <div class="font-bold text-2xl text-cyber-primary neon-text">{{ formatNumber(batch.alive_targets || 0) }}</div>
+                                </div>
+                                <div class="flex justify-end">
                                     <button 
                                         @click.stop="downloadTxt(batch.id)"
                                         class="mb-1 p-2 rounded bg-cyber-secondary/10 text-cyber-secondary border border-cyber-secondary/30 hover:bg-cyber-secondary/30 transition"
@@ -346,8 +386,37 @@
                                 <div class="h-full bg-cyber-primary" :style="{ width: getProgress(batch) + '%' }"></div>
                             </div>
                         </div>
-                        <div v-if="batches.length === 0" class="text-center p-4 text-xs text-cyber-dim">
-                            No active batches.
+                        <div v-if="currentBatches.length === 0" class="text-center p-6 text-xs text-cyber-dim space-y-2">
+                            <div>No running tasks right now.</div>
+                            <button
+                                v-if="queuedBatches.length > 0"
+                                @click="showQueuedDrawer = true"
+                                class="px-3 py-2 rounded border border-cyber-secondary/40 text-cyber-secondary bg-cyber-secondary/10 hover:bg-cyber-secondary/20 transition"
+                            >
+                                Open queued scans ({{ queuedBatches.length }})
+                            </button>
+                        </div>
+                    </div>
+                    <div v-if="finishedBatches.length > 0" class="border-t border-cyber-border/70 p-3 bg-black/20">
+                        <div class="text-[10px] uppercase tracking-wider text-cyber-dim mb-2">Recently Finished</div>
+                        <div class="grid gap-2">
+                            <div v-for="batch in finishedBatches" :key="`finished-${batch.id}`" class="flex items-center justify-between bg-black/30 border border-cyber-border rounded px-3 py-2 text-xs">
+                                <div class="min-w-0">
+                                    <div class="text-white truncate max-w-[16rem]" :title="batch.name || batch.id">{{ batch.name || 'Unnamed batch' }}</div>
+                                    <div class="text-cyber-dim font-mono">{{ shortBatchId(batch.id) }}</div>
+                                </div>
+                                <div class="flex items-center gap-2">
+                                    <span class="px-2 py-1 rounded border text-[10px]"
+                                          :class="batch.status === 'Completed'
+                                              ? 'border-green-800 bg-green-900/20 text-green-400'
+                                              : batch.status === 'Failed'
+                                                  ? 'border-red-900 bg-red-900/20 text-red-400'
+                                                  : 'border-red-900 bg-red-900/20 text-red-400'">
+                                        {{ String(batch.status || '').toUpperCase() }}
+                                    </span>
+                                    <span class="text-cyber-dim">{{ formatNumber(batch.alive_targets || 0) }} alive</span>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -378,6 +447,98 @@
 
         </div>
 
+        <button
+            v-if="!showQueuedDrawer"
+            @click="handleQueueButtonClick"
+            @pointerdown="startQueueButtonDrag"
+            class="fixed z-30 bg-cyber-secondary/15 hover:bg-cyber-secondary/25 text-cyber-secondary border border-cyber-secondary/40 rounded-l-2xl rounded-r-md px-3 py-4 shadow-[0_0_24px_rgba(0,194,255,0.18)] backdrop-blur-md transition flex items-center gap-3 touch-none select-none"
+            :class="isQueueButtonDragging ? 'cursor-grabbing' : 'cursor-grab'"
+            :style="queueButtonStyle"
+            :title="`展开等待队列（${queuedBatches.length} 个批次）`"
+        >
+            <div class="flex flex-col items-start leading-none">
+                <span class="text-[10px] uppercase tracking-[0.2em] text-cyber-dim">Queue</span>
+                <span class="text-xs font-bold">展开侧栏</span>
+            </div>
+            <span class="min-w-8 h-8 px-2 rounded-full bg-cyber-secondary/20 border border-cyber-secondary/30 text-sm font-bold flex items-center justify-center">
+                {{ queuedBatches.length }}
+            </span>
+            <i class="ph-bold ph-caret-left text-lg"></i>
+        </button>
+
+        <div
+            class="fixed inset-0 z-40"
+            :class="showQueuedDrawer ? 'pointer-events-auto' : 'pointer-events-none'"
+            aria-hidden="false"
+        >
+            <div
+                class="absolute inset-0 bg-black/55 transition-opacity duration-300"
+                :class="showQueuedDrawer ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'"
+                @click="showQueuedDrawer = false"
+            ></div>
+            <aside
+                class="absolute right-0 top-0 h-full w-full max-w-md bg-[#071218]/95 backdrop-blur-xl border-l border-cyber-border shadow-[0_0_40px_rgba(0,0,0,0.55)] transition-transform duration-300 flex flex-col"
+                :class="showQueuedDrawer ? 'translate-x-0 pointer-events-auto' : 'translate-x-full pointer-events-none'"
+            >
+                <div class="p-4 border-b border-cyber-border flex items-center justify-between">
+                    <div>
+                        <div class="text-white font-bold flex items-center gap-2">
+                            <i class="ph-bold ph-sidebar-simple"></i> QUEUED SCANS
+                        </div>
+                        <div class="text-[10px] text-cyber-dim mt-1">Not started yet. These batches have not produced scan progress.</div>
+                    </div>
+                    <button
+                        @click="showQueuedDrawer = false"
+                        class="w-9 h-9 rounded border border-cyber-border bg-black/40 text-cyber-dim hover:text-white hover:border-cyber-dim transition"
+                    >
+                        <i class="ph-bold ph-x"></i>
+                    </button>
+                </div>
+                <div class="p-4 border-b border-cyber-border/70 grid grid-cols-2 gap-2 text-xs">
+                    <div class="bg-black/30 border border-cyber-border rounded p-3">
+                        <div class="text-cyber-dim uppercase text-[10px]">Queued Batches</div>
+                        <div class="text-cyber-secondary text-2xl font-bold">{{ queuedBatches.length }}</div>
+                    </div>
+                    <div class="bg-black/30 border border-cyber-border rounded p-3">
+                        <div class="text-cyber-dim uppercase text-[10px]">Queued Targets</div>
+                        <div class="text-cyber-secondary text-2xl font-bold">{{ formatNumber(totalQueuedTargets) }}</div>
+                    </div>
+                </div>
+                <div class="flex-1 overflow-y-auto p-4 space-y-3">
+                    <div v-for="batch in queuedBatches" :key="`queued-${batch.id}`" class="bg-black/35 border border-cyber-border rounded p-3">
+                        <div class="flex items-start justify-between gap-3">
+                            <div class="min-w-0">
+                                <div class="text-white font-semibold truncate" :title="batch.name || batch.id">{{ batch.name || 'Unnamed batch' }}</div>
+                                <div class="text-[10px] font-mono text-cyber-secondary mt-1">{{ shortBatchId(batch.id) }}</div>
+                            </div>
+                            <span class="px-2 py-1 rounded border border-cyber-secondary/30 bg-cyber-secondary/10 text-cyber-secondary text-[10px]">QUEUED</span>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2 mt-3 text-xs">
+                            <div>
+                                <div class="text-cyber-dim uppercase text-[10px]">Targets</div>
+                                <div class="text-white font-bold">{{ formatNumber(batch.total_targets || 0) }}</div>
+                            </div>
+                            <div>
+                                <div class="text-cyber-dim uppercase text-[10px]">Pending Tasks</div>
+                                <div class="text-white font-bold">{{ formatNumber(batch.pending_tasks || 0) }}</div>
+                            </div>
+                            <div>
+                                <div class="text-cyber-dim uppercase text-[10px]">Submitted By</div>
+                                <div class="text-white truncate">{{ batch.submitted_by }}</div>
+                            </div>
+                            <div>
+                                <div class="text-cyber-dim uppercase text-[10px]">Ports</div>
+                                <div class="text-white truncate">{{ batch.scan_ports || 'default' }}</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div v-if="queuedBatches.length === 0" class="text-center text-xs text-cyber-dim py-10">
+                        No queued scans.
+                    </div>
+                </div>
+            </aside>
+        </div>
+
         <footer class="border-t border-cyber-border pt-4 flex justify-center items-center text-xs text-cyber-dim">
             <div class="font-mono opacity-50 hover:opacity-100 transition duration-300">
                 &copy; 2026 UJN MLNBA <span class="text-cyber-text font-bold">JiangHan</span>, <span class="text-cyber-text font-bold">Zhou Fulin</span>
@@ -387,7 +548,7 @@
     </div>
 
     <script>
-        const { createApp, ref, computed, onMounted, watch } = Vue;
+        const { createApp, ref, computed, onMounted, onBeforeUnmount, watch } = Vue;
 
         createApp({
             setup() {
@@ -401,6 +562,13 @@
                 const authUsername = ref('');
                 const authPassword = ref('');
                 const customPorts = ref('');
+                const showQueuedDrawer = ref(false);
+                const queueButtonPosition = ref({ x: 0, y: 0 });
+                const isQueueButtonDragging = ref(false);
+                let queueButtonPointerId = null;
+                let queueButtonMoved = false;
+                let queueButtonDragOffsetX = 0;
+                let queueButtonDragOffsetY = 0;
                 const startTime = Date.now();
                 const sessionTime = ref('00:00:00');
                 
@@ -416,9 +584,105 @@
                     return batches.value.reduce((acc, curr) => acc + (curr.scanned_targets || 0), 0);
                 });
 
+                const isQueuedBatch = (batch) => {
+                    const status = String(batch?.status || '').toLowerCase();
+                    return status === 'running'
+                        && Number(batch?.scanned_targets || 0) === 0
+                        && Number(batch?.leased_tasks || 0) === 0;
+                };
+
+                const currentBatches = computed(() => {
+                    return batches.value.filter((batch) => {
+                        const status = String(batch?.status || '').toLowerCase();
+                        return status === 'running' && !isQueuedBatch(batch);
+                    });
+                });
+
+                const queuedBatches = computed(() => {
+                    return batches.value.filter((batch) => isQueuedBatch(batch));
+                });
+
+                const finishedBatches = computed(() => {
+                    return batches.value
+                        .filter((batch) => ['completed', 'stopped', 'failed'].includes(String(batch?.status || '').toLowerCase()))
+                        .slice(0, 6);
+                });
+
+                const totalQueuedTargets = computed(() => {
+                    return queuedBatches.value.reduce((acc, curr) => acc + Number(curr?.pending_tasks || 0), 0);
+                });
+
+                const queueButtonStyle = computed(() => ({
+                    left: `${queueButtonPosition.value.x}px`,
+                    top: `${queueButtonPosition.value.y}px`,
+                }));
+
                 // Utilities
                 const formatNumber = (num) => {
                     return new Intl.NumberFormat().format(num);
+                };
+
+                const shortBatchId = (batchId) => {
+                    if (!batchId) return '';
+                    const head = String(batchId).split('-')[0] || String(batchId);
+                    return `${head}...`;
+                };
+
+                const clampQueueButtonPosition = (x, y) => {
+                    const buttonWidth = 176;
+                    const buttonHeight = 72;
+                    const margin = 16;
+                    const maxX = Math.max(margin, window.innerWidth - buttonWidth - margin);
+                    const maxY = Math.max(margin, window.innerHeight - buttonHeight - margin);
+                    return {
+                        x: Math.min(Math.max(margin, x), maxX),
+                        y: Math.min(Math.max(margin, y), maxY),
+                    };
+                };
+
+                const resetQueueButtonPosition = () => {
+                    const buttonWidth = 176;
+                    const defaultX = window.innerWidth - buttonWidth - 16;
+                    const defaultY = Math.max(16, Math.round((window.innerHeight / 2) - 36));
+                    queueButtonPosition.value = clampQueueButtonPosition(defaultX, defaultY);
+                };
+
+                const handleQueueButtonClick = () => {
+                    if (queueButtonMoved) return;
+                    showQueuedDrawer.value = true;
+                };
+
+                const startQueueButtonDrag = (event) => {
+                    queueButtonPointerId = event.pointerId;
+                    isQueueButtonDragging.value = true;
+                    queueButtonMoved = false;
+                    queueButtonDragOffsetX = event.clientX - queueButtonPosition.value.x;
+                    queueButtonDragOffsetY = event.clientY - queueButtonPosition.value.y;
+                    event.currentTarget?.setPointerCapture?.(event.pointerId);
+                };
+
+                const updateQueueButtonDrag = (event) => {
+                    if (!isQueueButtonDragging.value || event.pointerId !== queueButtonPointerId) return;
+                    const nextPos = clampQueueButtonPosition(
+                        event.clientX - queueButtonDragOffsetX,
+                        event.clientY - queueButtonDragOffsetY,
+                    );
+                    if (
+                        Math.abs(nextPos.x - queueButtonPosition.value.x) > 2
+                        || Math.abs(nextPos.y - queueButtonPosition.value.y) > 2
+                    ) {
+                        queueButtonMoved = true;
+                    }
+                    queueButtonPosition.value = nextPos;
+                };
+
+                const stopQueueButtonDrag = (event) => {
+                    if (event && queueButtonPointerId !== null && event.pointerId !== queueButtonPointerId) return;
+                    isQueueButtonDragging.value = false;
+                    queueButtonPointerId = null;
+                    window.setTimeout(() => {
+                        queueButtonMoved = false;
+                    }, 0);
                 };
 
                 const formatDate = (dateStr) => {
@@ -669,12 +933,17 @@
 
                 // Lifecycle
                 onMounted(() => {
+                    resetQueueButtonPosition();
+                    window.addEventListener('pointermove', updateQueueButtonDrag);
+                    window.addEventListener('pointerup', stopQueueButtonDrag);
+                    window.addEventListener('pointercancel', stopQueueButtonDrag);
+                    window.addEventListener('resize', resetQueueButtonPosition);
                     initChart(); // Initialize Chart
                     fetchStats();
                     fetchBatches();
                     
                     setInterval(fetchStats, 2000);
-                    setInterval(fetchBatches, 5000);
+                    setInterval(fetchBatches, 2000);
 
                     setInterval(() => {
                         const diff = Math.floor((Date.now() - startTime) / 1000);
@@ -685,11 +954,20 @@
                     }, 1000);
                 });
 
+                onBeforeUnmount(() => {
+                    window.removeEventListener('pointermove', updateQueueButtonDrag);
+                    window.removeEventListener('pointerup', stopQueueButtonDrag);
+                    window.removeEventListener('pointercancel', stopQueueButtonDrag);
+                    window.removeEventListener('resize', resetQueueButtonPosition);
+                });
+
                 return {
                     agents, batches, uploading, uploadStatus, uploadStatusClass,
+                    showQueuedDrawer, currentBatches, queuedBatches, finishedBatches, totalQueuedTargets,
+                    queueButtonStyle, isQueueButtonDragging, handleQueueButtonClick, startQueueButtonDrag,
                     globalPPS, totalScanned, sessionTime, fileInput,
                     selectedFile, authUsername, authPassword, customPorts,
-                    formatNumber, formatDate, getProgress,
+                    formatNumber, formatDate, getProgress, shortBatchId,
                     getAgentStatusColor, getAgentStatusText, getAgentStatusTextColor,
                     handleFileSelect, handleDrop, submitUpload,
                     emergencyStop,

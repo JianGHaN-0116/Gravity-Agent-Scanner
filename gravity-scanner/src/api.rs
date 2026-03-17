@@ -364,6 +364,8 @@ async fn upload_batch(
         submitted_by: submitted_by.clone(),
         priority,
         scan_ports: scan_ports.clone(),
+        pending_tasks: 0,
+        leased_tasks: 0,
     };
     if let Err(e) = state.db.create_batch(batch).await {
         return Json(serde_json::json!({ "error": format!("DB Error: {}", e) })).into_response();

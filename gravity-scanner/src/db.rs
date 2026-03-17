@@ -233,7 +233,35 @@ impl Database {
     }
 
     pub async fn get_batches(&self) -> Result<Vec<Batch>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, Batch>("SELECT * FROM batches ORDER BY created_at DESC")
+        let rows = sqlx::query_as::<_, Batch>(
+            "SELECT
+                b.id,
+                b.name,
+                b.status,
+                b.total_targets,
+                b.scanned_targets,
+                b.alive_targets,
+                b.created_at,
+                b.submitted_by,
+                b.priority,
+                b.scan_ports,
+                COALESCE(SUM(CASE WHEN st.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_tasks,
+                COALESCE(SUM(CASE WHEN st.status = 'leased' THEN 1 ELSE 0 END), 0) AS leased_tasks
+             FROM batches b
+             LEFT JOIN scan_tasks st ON st.batch_id = b.id
+             GROUP BY
+                b.id,
+                b.name,
+                b.status,
+                b.total_targets,
+                b.scanned_targets,
+                b.alive_targets,
+                b.created_at,
+                b.submitted_by,
+                b.priority,
+                b.scan_ports
+             ORDER BY b.created_at DESC",
+        )
             .fetch_all(&self.master_pool)
             .await?;
         Ok(rows)
