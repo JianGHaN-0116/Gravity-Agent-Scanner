@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import ipaddress
 import json
 import os
@@ -16,6 +17,8 @@ from typing import Any
 
 import httpx
 
+from dns_server_find.cidr_utils import address_from_int, iter_ipv4_chunk_bounds
+
 MODULE_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = MODULE_DIR / "runtime"
 DB_PATH = MODULE_DIR / "dns_server_find.db"
@@ -26,8 +29,8 @@ DEFAULT_SCANNER_USER = os.getenv(
 )
 DEFAULT_SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
 DEFAULT_PREFIXES = ["0.0.0.0/0"]
-DEFAULT_BATCH_SIZE = 65536
-DEFAULT_INFLIGHT_LIMIT = 1
+DEFAULT_BATCH_SIZE = 1_000_000
+DEFAULT_INFLIGHT_LIMIT = 0
 DEFAULT_POLL_INTERVAL_SEC = 2.0
 DNS_QUERY_TIMEOUT_SEC = 2.5
 
@@ -35,9 +38,12 @@ DNS_QUERY_TIMEOUT_SEC = 2.5
 @dataclass
 class GeneratedChunk:
     prefix: str
+    batch_seq: int
+    start_int: int
+    end_int: int
     start_ip: str
     end_ip: str
-    targets: list[str]
+    target_count: int
     next_prefix_index: int
     next_ip_int: int
     generation_done: bool
@@ -53,6 +59,21 @@ def _safe_name(name: str, fallback: str) -> str:
         for ch in (name or "").strip()
     ).strip("._ ")
     return text or fallback
+
+
+def _format_prefix_batch_name(prefix: str, batch_seq: int) -> str:
+    return _safe_name(f"{prefix}_{batch_seq:06d}", f"dns_batch_{batch_seq:06d}")[:120]
+
+
+def _write_ipv4_csv_range(file_path: Path, start_int: int, end_int: int) -> int:
+    count = 0
+    with file_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["ip"])
+        for value in range(start_int, end_int + 1):
+            writer.writerow([str(address_from_int(value, 4))])
+            count += 1
+    return count
 
 
 def _normalize_prefixes(prefixes: list[str] | None) -> list[str]:
@@ -247,7 +268,7 @@ class DnsDiscoveryManager:
                     status TEXT NOT NULL DEFAULT 'queued',
                     prefixes_json TEXT NOT NULL,
                     batch_size INTEGER NOT NULL,
-                    inflight_limit INTEGER NOT NULL DEFAULT 1,
+                    inflight_limit INTEGER NOT NULL DEFAULT 0,
                     current_prefix_index INTEGER NOT NULL DEFAULT 0,
                     next_ip_int INTEGER NOT NULL DEFAULT 0,
                     generation_done INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +294,8 @@ class DnsDiscoveryManager:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL,
                     batch_id TEXT NOT NULL UNIQUE,
+                    batch_name TEXT NOT NULL DEFAULT '',
+                    batch_seq INTEGER NOT NULL DEFAULT 0,
                     prefix TEXT NOT NULL,
                     start_ip TEXT NOT NULL,
                     end_ip TEXT NOT NULL,
@@ -347,6 +370,8 @@ class DnsDiscoveryManager:
             except sqlite3.OperationalError:
                 pass
             for sql in (
+                "ALTER TABLE dns_batches ADD COLUMN batch_name TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE dns_batches ADD COLUMN batch_seq INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE dns_ipv4_servers ADD COLUMN ipv4_dns_query_status TEXT NOT NULL DEFAULT 'pending'",
                 "ALTER TABLE dns_ipv4_servers ADD COLUMN ipv4_dns_response_type TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE dns_ipv4_servers ADD COLUMN ipv4_dns_response_rcode INTEGER",
@@ -383,7 +408,7 @@ class DnsDiscoveryManager:
     ) -> dict[str, Any]:
         normalized = _normalize_prefixes(prefixes)
         batch_size = max(1, int(batch_size))
-        inflight_limit = max(1, int(inflight_limit))
+        inflight_limit = max(0, int(inflight_limit))
         run_id = uuid.uuid4().hex
         run_name = _safe_name(
             name or f"dns_discovery_{time.strftime('%Y%m%d_%H%M%S')}",
@@ -574,10 +599,11 @@ class DnsDiscoveryManager:
         if refreshed is None:
             return
 
+        inflight_limit = int(refreshed["inflight_limit"])
         while (
             refreshed["status"] == "running"
             and int(refreshed["generation_done"]) == 0
-            and inflight < int(refreshed["inflight_limit"])
+            and (inflight_limit <= 0 or inflight < inflight_limit)
         ):
             chunk = self._generate_chunk(refreshed)
             if chunk is None:
@@ -690,25 +716,33 @@ class DnsDiscoveryManager:
                 next_ip_int = 0
                 continue
 
-            targets: list[str] = []
-            while cursor <= end_int and len(targets) < batch_size:
-                targets.append(str(ipaddress.IPv4Address(cursor)))
-                cursor += 1
-
-            if not targets:
+            bounds_iter = iter_ipv4_chunk_bounds(
+                network,
+                chunk_size=batch_size,
+                start_int=cursor,
+                end_int=end_int,
+            )
+            chunk_bounds = next(bounds_iter, None)
+            if chunk_bounds is None:
                 prefix_index += 1
                 next_ip_int = 0
                 continue
+            chunk_start_int, chunk_end_int = chunk_bounds
+            target_count = (chunk_end_int - chunk_start_int) + 1
+            batch_seq = ((chunk_start_int - start_int) // batch_size) + 1
 
-            exhausted = cursor > end_int
+            exhausted = chunk_end_int >= end_int
             next_prefix_index = prefix_index + 1 if exhausted else prefix_index
-            next_cursor = 0 if exhausted else cursor
+            next_cursor = 0 if exhausted else chunk_end_int + 1
             generation_done = next_prefix_index >= len(prefixes) and exhausted
             return GeneratedChunk(
                 prefix=prefix,
-                start_ip=targets[0],
-                end_ip=targets[-1],
-                targets=targets,
+                batch_seq=batch_seq,
+                start_int=chunk_start_int,
+                end_int=chunk_end_int,
+                start_ip=str(address_from_int(chunk_start_int, 4)),
+                end_ip=str(address_from_int(chunk_end_int, 4)),
+                target_count=target_count,
                 next_prefix_index=next_prefix_index,
                 next_ip_int=next_cursor,
                 generation_done=generation_done,
@@ -722,11 +756,9 @@ class DnsDiscoveryManager:
         run: dict[str, Any],
         chunk: GeneratedChunk,
     ) -> tuple[str | None, str | None]:
-        batch_name = (
-            f"dnsfind_{run_id[:8]}_{chunk.start_ip.replace('.', '_')}"
-        )[:120]
-        temp_path = RUNTIME_DIR / f"{run_id}_{uuid.uuid4().hex}.txt"
-        temp_path.write_text("\n".join(chunk.targets) + "\n", encoding="utf-8")
+        batch_name = _format_prefix_batch_name(chunk.prefix, chunk.batch_seq)
+        temp_path = RUNTIME_DIR / f"{run_id}_{chunk.batch_seq:06d}_{uuid.uuid4().hex}.csv"
+        written_count = _write_ipv4_csv_range(temp_path, chunk.start_int, chunk.end_int)
         try:
             batch_id, error = self._submit_batch_file(
                 scanner_api=str(run["scanner_api"]),
@@ -748,17 +780,19 @@ class DnsDiscoveryManager:
             conn.execute(
                 """
                 INSERT INTO dns_batches (
-                    run_id, batch_id, prefix, start_ip, end_ip, target_count,
+                    run_id, batch_id, batch_name, batch_seq, prefix, start_ip, end_ip, target_count,
                     scanner_status, processed, submitted_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'submitted', 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'submitted', 0, ?, ?)
                 """,
                 (
                     run_id,
                     batch_id,
+                    batch_name,
+                    chunk.batch_seq,
                     chunk.prefix,
                     chunk.start_ip,
                     chunk.end_ip,
-                    len(chunk.targets),
+                    written_count,
                     _now_text(),
                     _now_text(),
                 ),
@@ -778,7 +812,7 @@ class DnsDiscoveryManager:
                     chunk.next_prefix_index,
                     chunk.next_ip_int,
                     1 if chunk.generation_done else 0,
-                    len(chunk.targets),
+                    written_count,
                     _now_text(),
                     run_id,
                 ),

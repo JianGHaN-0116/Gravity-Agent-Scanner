@@ -4,7 +4,8 @@ web_app.py — GravityAgent Web Interface  (Multi-User Edition)
 """
 from __future__ import annotations
 
-import hashlib, heapq, json, os, re, secrets, shutil, sqlite3, subprocess
+import hashlib, heapq, ipaddress, json, os, re, secrets, shutil, sqlite3, subprocess
+import sys
 import threading, time
 import uuid
 from datetime import datetime
@@ -13,12 +14,21 @@ from pathlib import Path
 
 import httpx
 from flask import Flask, g, jsonify, render_template, request, send_file, session
+
+AGENT_DIR = Path(__file__).resolve().parent
+BASE_DIR = AGENT_DIR.parent
+for _path in (AGENT_DIR, BASE_DIR):
+    _path_str = str(_path)
+    if _path_str not in sys.path:
+        sys.path.insert(0, _path_str)
+
+from dns_server_find.expand_public_ipv4 import write_ip_export
 from runtime_paths import agent_temp_path, ensure_runtime_roots
 
-BASE_DIR     = Path("/home/mlnba4090/final")
+BASE_DIR     = BASE_DIR
 BATCH_DB_DIR = BASE_DIR / "data"
 MASTER_DB    = BASE_DIR / "master.db"
-AGENT_DIR    = Path(__file__).parent
+AGENT_DIR    = AGENT_DIR
 USERS_DB     = AGENT_DIR / "users.db"
 UPLOAD_DIR   = BASE_DIR / "upload"
 DOWNLOAD_DIR = BASE_DIR / "download"
@@ -50,6 +60,8 @@ DEFAULT_CONFIG = {
     "proxy_url":    "http://127.0.0.1:7890",
     "enable_proxy": True,
 }
+
+MAX_CIDR_EXPAND_LIMIT = int(os.getenv("MAX_CIDR_EXPAND_LIMIT", "20000000"))
 
 # ── DB ────────────────────────────────────────────────────────
 
@@ -225,6 +237,16 @@ def _save_cfg(uid: str, cfg: dict):
             "INSERT OR REPLACE INTO user_configs (user_id,config_json) VALUES (?,?)",
             (uid, json.dumps(cfg, ensure_ascii=False)),
         )
+
+
+def _register_user_file(uid: str, file_path: Path) -> str:
+    target = file_path.resolve()
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO user_files(user_id,file_path,file_name,file_size) VALUES(?,?,?,?)",
+            (uid, str(target), target.name, target.stat().st_size),
+        )
+    return str(target)
 
 def _configure_agent_runtime(uid: str):
     import agent as am
@@ -1276,6 +1298,86 @@ def api_scan_upload():
         "scan_ports": scan_ports,
         "max_size_mb": max_size//1024//1024})
 
+
+@app.route("/api/scan/expand_cidr_csv", methods=["POST"])
+@login_required
+def api_scan_expand_cidr_csv():
+    payload = request.get_json(silent=True) or {}
+    prefixes_raw = str(payload.get("prefixes") or "").strip()
+    if not prefixes_raw:
+        return jsonify({"error":"缺少 prefixes"}),400
+
+    limit = int(payload.get("limit") or 0)
+    if limit < 0:
+        return jsonify({"error":"limit 必须 >= 0"}),400
+    if limit == 0:
+        limit = MAX_CIDR_EXPAND_LIMIT
+    if limit > MAX_CIDR_EXPAND_LIMIT:
+        return jsonify({"error":f"limit 超出上限，当前最大允许 {MAX_CIDR_EXPAND_LIMIT:,}"}),400
+
+    exclude_special_use = bool(payload.get("exclude_special_use", False))
+    include_private = bool(payload.get("include_private", False))
+    chunk_size = max(1, int(payload.get("chunk_size") or 262144))
+    threads = max(1, int(payload.get("threads") or 4))
+
+    try:
+        import agent as am
+
+        prefix_list, err = am._parse_cidr_prefixes(
+            prefixes_raw,
+            default_prefixes=[],
+            allowed_versions=None,
+        )
+        if err:
+            return jsonify({"error": err}), 400
+
+        uid = g.user["user_id"]
+        uid_dl_dir = DOWNLOAD_DIR / uid
+        uid_dl_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = uid_dl_dir / f"cidr_expand_{ts}.csv"
+
+        remaining = limit
+        emitted_total = 0
+        with out_path.open("w", encoding="utf-8", newline="") as stream:
+            stream.write("ip\n")
+            for raw_prefix in prefix_list:
+                if remaining <= 0:
+                    break
+                network = ipaddress.ip_network(raw_prefix, strict=False)
+                emitted = write_ip_export(
+                    stream,
+                    root=network,
+                    exclude_private=not include_private,
+                    exclude_special_use=exclude_special_use,
+                    limit=remaining,
+                    output_format="csv",
+                    chunk_size=chunk_size,
+                    threads=threads,
+                    progress_every=0,
+                    progress_label="web_expand_cidr_csv",
+                    include_header=(emitted_total == 0),
+                )
+                emitted_total += emitted
+                remaining -= emitted
+
+        registered_path = _register_user_file(uid, out_path)
+        return jsonify({
+            "status":"ok",
+            "file_path": registered_path,
+            "file_name": Path(registered_path).name,
+            "download_url": f"/api/download?path={registered_path}",
+            "prefixes": prefix_list,
+            "emitted_count": emitted_total,
+            "exclude_special_use": exclude_special_use,
+            "include_private": include_private,
+            "chunk_size": chunk_size,
+            "threads": threads,
+            "limit": limit,
+        })
+    except Exception as exc:
+        return jsonify({"error": f"CIDR 展开失败: {exc}"}), 500
+
 @app.route("/api/scan/queue/<token>")
 @login_required
 def api_scan_queue(token):
@@ -1408,8 +1510,8 @@ def api_dns_discovery_start():
 
     payload = request.get_json(silent=True) or {}
     prefixes_raw = str(payload.get("prefixes") or "").strip()
-    batch_size = int(payload.get("batch_size") or 65536)
-    inflight_limit = int(payload.get("inflight_limit") or 1)
+    batch_size = int(payload.get("batch_size") or 1000000)
+    inflight_limit = int(payload.get("inflight_limit") or 0)
     run_name = str(payload.get("run_name") or "").strip()
 
     try:

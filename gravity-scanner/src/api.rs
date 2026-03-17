@@ -28,6 +28,36 @@ struct UploadBatchParams {
     ports: Option<String>,
 }
 
+fn parse_upload_target_line(raw_line: &str) -> Option<String> {
+    let trimmed = raw_line
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .trim_matches(|ch| ch == '\r' || ch == '\n');
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+
+    // Accept both plain "ip-per-line" text and single-column CSV with an optional "ip" header.
+    let candidate = if trimmed.contains(',') {
+        trimmed
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    if candidate.is_empty() || candidate.eq_ignore_ascii_case("ip") {
+        return None;
+    }
+
+    Some(candidate)
+}
+
 /// 从 Authorization: Basic <base64> 头中提取用户名和密码
 fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     let auth_str = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -381,8 +411,7 @@ async fn upload_batch(
                         limit_exceeded = true;
                         break;
                     }
-                    let ip_str = line.trim().to_string();
-                    if !ip_str.is_empty() {
+                    if let Some(ip_str) = parse_upload_target_line(&line) {
                         chunk.push(ip_str);
                         total_count += 1;
                         if chunk.len() >= UPLOAD_ENQUEUE_CHUNK_SIZE {

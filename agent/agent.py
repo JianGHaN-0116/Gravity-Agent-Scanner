@@ -49,6 +49,7 @@ from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 from dns_server_find import get_dns_discovery_manager
+from dns_server_find.cidr_utils import expand_ipv4_int_range, iter_ipv4_chunk_bounds
 from runtime_paths import agent_export_path, agent_temp_path, ensure_runtime_roots
 from service_identify import ServiceIdentifyError, ServiceIdentifier
 from sixforest import SixForestError, SixForestMiner
@@ -668,8 +669,9 @@ def _export_txt(category: str, stem: str, *, prefix: str | None = None) -> Path:
 
 
 def _make_temp_submission_file(prefix: str, lines: list[str]) -> Path:
-    path = agent_temp_path(prefix, suffix=".txt")
-    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    path = agent_temp_path(prefix, suffix=".csv")
+    payload = "ip\n" + "".join(f"{line}\n" for line in lines)
+    path.write_text(payload, encoding="utf-8")
     return path
 
 
@@ -711,7 +713,17 @@ def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[lis
     host_bits = net.max_prefixlen - net.prefixlen
 
     if usable_total <= budget:
-        targets = [str(addr_ctor(net_int + i)) for i in range(usable_total)]
+        if net.version == 4:
+            targets: list[str] = []
+            for start_int, end_int in iter_ipv4_chunk_bounds(
+                ipaddress.IPv4Network(net.with_prefixlen),
+                chunk_size=min(65536, usable_total),
+                start_int=net_int,
+                end_int=net_int + usable_total - 1,
+            ):
+                targets.extend(expand_ipv4_int_range(start_int, end_int))
+        else:
+            targets = [str(addr_ctor(net_int + i)) for i in range(usable_total)]
         desc = f"全量展开 {family} 网段 {prefix_str}，共 {usable_total:,} 个地址"
     else:
         step = max(1, usable_total // budget)
@@ -2024,10 +2036,15 @@ def _read_lines_from_file(file_path: str) -> list[str]:
     ]
 
 
-def _parse_dns_discovery_prefixes(prefixes: str) -> tuple[list[str], str | None]:
+def _parse_cidr_prefixes(
+    prefixes: str,
+    *,
+    default_prefixes: list[str] | None = None,
+    allowed_versions: set[int] | None = None,
+) -> tuple[list[str], str | None]:
     raw = (prefixes or "").strip()
     if not raw:
-        return ["0.0.0.0/0"], None
+        return list(default_prefixes or []), None
 
     if raw.startswith("文件:"):
         file_path = raw[3:].strip()
@@ -2043,7 +2060,8 @@ def _parse_dns_discovery_prefixes(prefixes: str) -> tuple[list[str], str | None]
             lines.extend(part.strip() for part in line.split() if part.strip())
 
     if not lines:
-        return [], "未提供任何 IPv4 前缀。"
+        version_msg = "IPv4/IPv6" if not allowed_versions else "/".join(f"IPv{v}" for v in sorted(allowed_versions))
+        return [], f"未提供任何 {version_msg} 前缀。"
 
     seen: set[str] = set()
     normalized: list[str] = []
@@ -2051,14 +2069,23 @@ def _parse_dns_discovery_prefixes(prefixes: str) -> tuple[list[str], str | None]
         try:
             net = ipaddress.ip_network(line, strict=False)
         except ValueError as exc:
-            return [], f"无效 IPv4 前缀 '{line}': {exc}"
-        if net.version != 4:
-            return [], f"仅支持 IPv4 前缀，收到: {line}"
+            return [], f"无效 CIDR 前缀 '{line}': {exc}"
+        if allowed_versions and net.version not in allowed_versions:
+            version_msg = "/".join(f"IPv{v}" for v in sorted(allowed_versions))
+            return [], f"仅支持 {version_msg} 前缀，收到: {line}"
         cidr = str(net)
         if cidr not in seen:
             seen.add(cidr)
             normalized.append(cidr)
     return normalized, None
+
+
+def _parse_dns_discovery_prefixes(prefixes: str) -> tuple[list[str], str | None]:
+    return _parse_cidr_prefixes(
+        prefixes,
+        default_prefixes=["0.0.0.0/0"],
+        allowed_versions={4},
+    )
 
 
 def _normalize_dns_stack_filter(stack_type: str) -> tuple[str | None, str | None]:
@@ -2568,8 +2595,8 @@ def start_dns_server_discovery(
         str,
         "要探测的 IPv4 前缀列表，支持多行/逗号分隔 CIDR，留空默认扫描 0.0.0.0/0；也支持 '文件:<绝对路径>'",
     ] = "0.0.0.0/0",
-    batch_size: Annotated[int, "每个 gravity-scanner 批次包含多少个 IPv4 地址，默认 65536"] = 65536,
-    inflight_limit: Annotated[int, "最多允许多少个 scanner 批次并行在途，默认 1"] = 1,
+    batch_size: Annotated[int, "每个 gravity-scanner 批次包含多少个 IPv4 地址，默认 1000000"] = 1000000,
+    inflight_limit: Annotated[int, "最多允许多少个 scanner 批次并行在途，默认 0；0 表示不限制，边展开边持续提交"] = 0,
     run_name: Annotated[str, "可选：本次自动化流程的名称"] = "",
 ) -> str:
     """
@@ -2581,8 +2608,8 @@ def start_dns_server_discovery(
     """
     if batch_size <= 0:
         return "batch_size 必须 > 0。"
-    if inflight_limit <= 0:
-        return "inflight_limit 必须 > 0。"
+    if inflight_limit < 0:
+        return "inflight_limit 必须 >= 0；0 表示不限制。"
 
     prefix_list, err = _parse_dns_discovery_prefixes(prefixes)
     if err:

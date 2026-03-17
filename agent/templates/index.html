@@ -272,6 +272,44 @@ input:checked+.slider::before{transform:translateX(16px)}
             <span id="upload-status" style="font-size:12px;color:var(--muted)"></span>
           </div>
         </div>
+        <div class="card">
+          <div class="card-title">🧮 CIDR 展开为 CSV</div>
+          <div class="form-group">
+            <label>CIDR 网段</label>
+            <textarea id="cidr-expand-input" rows="5" placeholder="每行一个 IPv4/IPv6 CIDR，例如：&#10;202.194.64.0/24&#10;2001:db8::/120"></textarea>
+          </div>
+          <div class="row2">
+            <div class="form-group">
+              <label>最多展开地址数</label>
+              <input type="text" id="cidr-expand-limit" value="1000000" placeholder="默认 1000000" />
+            </div>
+            <div class="form-group">
+              <label>Chunk 大小</label>
+              <input type="text" id="cidr-expand-chunk" value="262144" placeholder="默认 262144" />
+            </div>
+          </div>
+          <div class="row2">
+            <div class="form-group">
+              <label>线程数</label>
+              <input type="text" id="cidr-expand-threads" value="4" placeholder="默认 4" />
+            </div>
+            <div class="form-group" style="display:flex;flex-direction:column;justify-content:flex-end;gap:8px">
+              <div class="toggle-row">
+                <label style="margin:0;color:var(--text)">排除常见特殊用途网段</label>
+                <label class="toggle"><input type="checkbox" id="cidr-expand-special" checked /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <label style="margin:0;color:var(--text)">包含 RFC1918 私有地址</label>
+                <label class="toggle"><input type="checkbox" id="cidr-expand-private" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;gap:9px;align-items:center">
+            <button class="btn btn-primary" id="cidr-expand-btn" onclick="expandCidrsToCsv()">生成 CSV</button>
+            <span id="cidr-expand-status" style="font-size:12px;color:var(--muted)"></span>
+          </div>
+          <div id="cidr-expand-result" style="display:none;margin-top:12px"></div>
+        </div>
         <div id="scan-result-card" style="display:none">
           <div class="card">
             <div class="card-title">📊 扫描结果</div>
@@ -844,6 +882,50 @@ async function uploadFile(){
       }catch{}
     },1500);
   }catch(e){document.getElementById('upload-status').textContent='上传失败';setScanAlert('error','❌ 网络错误');document.getElementById('scan-result-card').style.display='block';uploadBtn.disabled=false;}
+}
+async function expandCidrsToCsv(){
+  const btn=document.getElementById('cidr-expand-btn');
+  const status=document.getElementById('cidr-expand-status');
+  const result=document.getElementById('cidr-expand-result');
+  const prefixes=(document.getElementById('cidr-expand-input').value||'').trim();
+  if(!prefixes){result.style.display='block';result.innerHTML='<div class="alert alert-error">❌ 请输入至少一个 IPv4/IPv6 CIDR</div>';return;}
+  const limit=parseInt((document.getElementById('cidr-expand-limit').value||'1000000').trim(),10)||0;
+  const chunkSize=parseInt((document.getElementById('cidr-expand-chunk').value||'262144').trim(),10)||262144;
+  const threads=parseInt((document.getElementById('cidr-expand-threads').value||'4').trim(),10)||4;
+  const excludeSpecialUse=!!document.getElementById('cidr-expand-special').checked;
+  const includePrivate=!!document.getElementById('cidr-expand-private').checked;
+  btn.disabled=true;status.textContent='展开中…';result.style.display='none';
+  try{
+    const r=await fetch('/api/scan/expand_cidr_csv',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        prefixes,
+        limit,
+        chunk_size:chunkSize,
+        threads,
+        exclude_special_use:excludeSpecialUse,
+        include_private:includePrivate
+      })
+    });
+    const d=await r.json();
+    if(d.error){
+      result.style.display='block';
+      result.innerHTML=`<div class="alert alert-error">❌ ${d.error}</div>`;
+      status.textContent='生成失败';
+      btn.disabled=false;
+      return;
+    }
+    status.textContent=`已生成 ${Number(d.emitted_count||0).toLocaleString()} 条`;
+    result.style.display='block';
+    result.innerHTML=`<div class="alert alert-success">✅ 已生成 CSV：<strong>${d.file_name}</strong><br>地址数：${Number(d.emitted_count||0).toLocaleString()}<br><a class="dl-link" href="${d.download_url}">⬇ 下载 CSV</a></div>`;
+    loadFiles();
+  }catch(e){
+    result.style.display='block';
+    result.innerHTML='<div class="alert alert-error">❌ 请求失败</div>';
+    status.textContent='生成失败';
+  }
+  btn.disabled=false;
 }
 function setScanAlert(type,msg){document.getElementById('scan-alert').innerHTML=`<div class="alert alert-${type}">${msg}</div>`;}
 async function pollStatus(){const d=await refreshStatus(true);if(!d)return;if(d.status==='completed'||d.status==='failed'){clearInterval(pollIv);pollIv=null;}}
