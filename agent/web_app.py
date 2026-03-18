@@ -303,15 +303,28 @@ _pq_lock  = threading.Lock()
 _pq_event = threading.Event()
 _pq_meta: dict[str,dict] = {}
 
-def _enqueue(uid: str, role: str, fpath: str, count: int, scan_ports: list[int] | None = None) -> str:
+def _enqueue(
+    uid: str,
+    role: str,
+    fpath: str,
+    count: int,
+    scan_ports: list[int] | None = None,
+    scan_icmp: bool | None = None,
+    scan_parallel_probes: bool | None = None,
+) -> str:
     token = secrets.token_hex(8)
     pri   = 100 if role=="admin" else 1
     scan_ports = list(scan_ports or [])
     with _pq_lock:
-        heapq.heappush(_pq, (-pri, time.time(), token, uid, fpath, tuple(scan_ports)))
+        heapq.heappush(
+            _pq,
+            (-pri, time.time(), token, uid, fpath, tuple(scan_ports), scan_icmp, scan_parallel_probes),
+        )
         _pq_meta[token] = {"status":"queued","user_id":uid,"priority":pri,
             "submitted_count":count,"batch_id":None,
             "scan_ports": ",".join(str(p) for p in scan_ports),
+            "scan_icmp": scan_icmp,
+            "scan_parallel_probes": scan_parallel_probes,
             "error":"",
             "queued_at":datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     _pq_event.set()
@@ -324,10 +337,16 @@ def _scan_worker():
             with _pq_lock:
                 if not _pq: break
                 item = heapq.heappop(_pq)
-            _,_,token,uid,fpath,scan_ports = item
+            _,_,token,uid,fpath,scan_ports,scan_icmp,scan_parallel_probes = item
             with _pq_lock:
                 if token in _pq_meta: _pq_meta[token]["status"]="submitting"
-            batch_id, submit_error = _do_submit(uid, fpath, list(scan_ports))
+            batch_id, submit_error = _do_submit(
+                uid,
+                fpath,
+                list(scan_ports),
+                scan_icmp,
+                scan_parallel_probes,
+            )
             try: os.unlink(fpath)
             except: pass
             with _pq_lock:
@@ -359,13 +378,24 @@ def _normalize_status(status: str) -> str:
         return s
     return "unknown"
 
-def _do_submit(uid: str, fpath: str, scan_ports: list[int] | None = None) -> tuple[str|None, str|None]:
+def _do_submit(
+    uid: str,
+    fpath: str,
+    scan_ports: list[int] | None = None,
+    scan_icmp: bool | None = None,
+    scan_parallel_probes: bool | None = None,
+) -> tuple[str|None, str|None]:
     if not Path(fpath).is_file():
         return None, f"提交文件不存在: {fpath}"
 
     try:
         am = _configure_agent_runtime(uid)
-        return am._submit_batch_file(str(fpath), ports=scan_ports or None)
+        return am._submit_batch_file(
+            str(fpath),
+            ports=scan_ports or None,
+            icmp=scan_icmp,
+            parallel_probes=scan_parallel_probes,
+        )
     except Exception as e:
         return None, f"提交异常: {e}"
 
@@ -475,7 +505,7 @@ def _fallback_predict_from_file(uid: str, raw_msg: str, attached_file_path: str)
             "file_path": attached_file_path,
             "algorithm": _infer_file_prediction_algorithm(raw_msg),
             "budget": 5000,
-            "seed_limit": 50000,
+            "seed_limit": 0,
             "prefix_filter": _infer_prefix_filter(raw_msg),
             "save_file": True,
         }
@@ -1282,20 +1312,30 @@ def api_scan_upload():
         scan_ports, port_err = am._parse_scanner_ports_spec(ports_raw)
         if port_err:
             return jsonify({"error":port_err}),400
+        scan_icmp, icmp_err = am._parse_icmp_mode(request.form.get("icmp"))
+        if icmp_err:
+            return jsonify({"error":icmp_err}),400
+        scan_parallel_probes, parallel_err = am._parse_parallel_probes_mode(
+            request.form.get("parallel_probes")
+        )
+        if parallel_err:
+            return jsonify({"error":parallel_err}),400
         raw=[l.strip() for l in open(str(upload_path)) if l.strip() and not l.startswith("#")]
-        notes=[]; ips=am._resolve_mixed_lines(raw,65536,notes)
-        if not ips:
-            return jsonify({"error":"文件中未找到有效的 IP 地址或 CIDR 行"}),400
-        # 展开后的提交文件放临时目录，由 worker 提交后删除
+        notes=[]; targets=am._normalize_scan_submission_lines(raw, notes)
+        if not targets:
+            return jsonify({"error":"文件中未找到有效的 IP 地址、CIDR 或 IP range 行"}),400
+        # 目标文件放临时目录，由 worker 提交后删除；CIDR/range 原样透传给 scanner。
         sub_path = str(agent_temp_path("web_scan_queue", suffix=".txt"))
-        Path(sub_path).write_text("\n".join(ips) + "\n", encoding="utf-8")
-        count=len(ips)
+        Path(sub_path).write_text("\n".join(targets) + "\n", encoding="utf-8")
+        count=len(targets)
     except Exception as e:
         return jsonify({"error":f"文件解析失败: {e}"}),500
-    token=_enqueue(uid,role,sub_path,count,scan_ports)
+    token=_enqueue(uid,role,sub_path,count,scan_ports,scan_icmp,scan_parallel_probes)
     return jsonify({"queue_token":token,"submitted_count":count,
         "expand_notes":notes[:10],"priority":100 if role=="admin" else 1,
         "scan_ports": scan_ports,
+        "scan_icmp": scan_icmp,
+        "scan_parallel_probes": scan_parallel_probes,
         "max_size_mb": max_size//1024//1024})
 
 
@@ -1409,6 +1449,8 @@ def api_scan_status(batch_id):
         "total_targets":t,"scanned_targets":s,"alive_targets":a,
         "submitted_by": info.get("submitted_by",""),
         "scan_ports": str(info.get("scan_ports") or ""),
+        "scan_icmp": info.get("scan_icmp"),
+        "scan_parallel_probes": info.get("scan_parallel_probes"),
         "ssh_alive_targets": ssh_alive,
         "hit_rate":round(a/t*100,2) if t else 0.0,
         "progress":round(s/t*100,1) if t else 0.0,"created_at":info.get("created_at","")})
@@ -1455,6 +1497,8 @@ def api_scan_batches():
                 "alive_targets":a,"hit_rate":round(a/t*100,2) if t else 0.0,
                 "created_at":b.get("created_at",""),
                 "scan_ports": str(b.get("scan_ports","") or ""),
+                "scan_icmp": b.get("scan_icmp"),
+                "scan_parallel_probes": b.get("scan_parallel_probes"),
                 "submitted_by":submitted_uid,
                 "submitted_name":submitted_name})
         return jsonify(result)
@@ -1465,11 +1509,11 @@ def api_scan_batches():
             if owned is not None:
                 ph=",".join("?"*len(owned)) if owned else "NULL"
                 rows=conn.execute(
-                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by,scan_ports "
+                    f"SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by,scan_ports,scan_icmp,scan_parallel_probes "
                     f"FROM batches WHERE id IN ({ph}) ORDER BY created_at DESC LIMIT 50",list(owned)).fetchall()
             else:
                 rows=conn.execute(
-                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by,scan_ports "
+                    "SELECT id,name,status,total_targets,scanned_targets,alive_targets,created_at,submitted_by,scan_ports,scan_icmp,scan_parallel_probes "
                     "FROM batches ORDER BY created_at DESC LIMIT 50").fetchall()
             conn.close()
             result=[]

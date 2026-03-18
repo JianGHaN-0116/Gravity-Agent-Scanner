@@ -5,6 +5,7 @@ use futures::stream::{self, StreamExt};
 use rand::seq::SliceRandom;
 use reqwest::Client;
 use std::collections::hash_map::DefaultHasher;
+use std::env;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -29,11 +30,99 @@ use pnet::transport::{self, TransportChannelType, TransportProtocol};
 
 const BUFFER_SIZE_16MB: usize = 16 * 1024 * 1024;
 const COOKIE_SALT: &str = "gravity-system-v1-salt";
-const SCAN_TIMEOUT_MS: u64 = 3000;
+const DEFAULT_SCAN_TIMEOUT_MS: u64 = 900;
 const APP_CONNECT_TIMEOUT_MS: u64 = 2000;
 const SSH_BANNER_TIMEOUT_MS: u64 = 1200;
-const RESULT_SETTLE_IDLE_MS: u64 = 600;
+const DEFAULT_RESULT_SETTLE_IDLE_MS: u64 = 120;
+const DEFAULT_AGENT_PULL_MAX_TARGETS: usize = 200_000;
+const DEFAULT_BURST_SENDER_THREADS: usize = 8;
+const MAX_AGENT_PULL_MAX_TARGETS: usize = 200_000;
+const MAX_BURST_SENDER_THREADS: usize = 32;
 const PREFERRED_PORTS: [u16; 3] = [22, 80, 443];
+
+#[derive(Debug, Clone)]
+struct EngineTuning {
+    enable_app_connect_fallback: bool,
+    enable_org_lookup: bool,
+    shuffle_targets: bool,
+    track_org_probe_stats: bool,
+    scan_timeout_ms: u64,
+    result_settle_idle_ms: u64,
+    agent_pull_max_targets: usize,
+    burst_sender_threads: usize,
+}
+
+impl EngineTuning {
+    fn from_env() -> Self {
+        let available = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(DEFAULT_BURST_SENDER_THREADS);
+        let burst_default = available.clamp(1, 16);
+        let enable_app_connect_fallback =
+            read_env_bool("GRAVITY_ENABLE_APP_CONNECT_FALLBACK", false);
+        let enable_org_lookup =
+            read_env_bool("GRAVITY_ENABLE_ORG_LOOKUP", enable_app_connect_fallback);
+        let shuffle_targets = read_env_bool("GRAVITY_SHUFFLE_TARGETS", false);
+
+        Self {
+            enable_app_connect_fallback,
+            enable_org_lookup,
+            shuffle_targets,
+            track_org_probe_stats: enable_app_connect_fallback && enable_org_lookup,
+            scan_timeout_ms: read_env_u64(
+                "GRAVITY_SCAN_TIMEOUT_MS",
+                DEFAULT_SCAN_TIMEOUT_MS,
+                100,
+                10_000,
+            ),
+            result_settle_idle_ms: read_env_u64(
+                "GRAVITY_RESULT_SETTLE_IDLE_MS",
+                DEFAULT_RESULT_SETTLE_IDLE_MS,
+                50,
+                5_000,
+            ),
+            agent_pull_max_targets: read_env_usize(
+                "GRAVITY_AGENT_PULL_MAX_TARGETS",
+                DEFAULT_AGENT_PULL_MAX_TARGETS,
+                1,
+                MAX_AGENT_PULL_MAX_TARGETS,
+            ),
+            burst_sender_threads: read_env_usize(
+                "GRAVITY_BURST_SENDER_THREADS",
+                burst_default,
+                1,
+                MAX_BURST_SENDER_THREADS,
+            ),
+        }
+    }
+}
+
+fn read_env_bool(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn read_env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+fn read_env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
 
 struct StatelessVerifier;
 
@@ -164,6 +253,7 @@ struct PendingTargetV4 {
     ip_text: Arc<str>,
     org: Arc<str>,
     ticket: ProbeTicket,
+    strict_icmp_only: bool,
 }
 
 #[derive(Debug)]
@@ -172,6 +262,7 @@ struct PendingTargetV6 {
     ip_text: Arc<str>,
     org: Arc<str>,
     ticket: ProbeTicket,
+    strict_icmp_only: bool,
 }
 
 #[derive(Clone)]
@@ -207,7 +298,8 @@ impl PacketFactory {
     #[inline(always)]
     fn build_tcp_syn(buf: &mut [u8], dst_port: u16, seq: u32) -> usize {
         let mut packet = MutableTcpPacket::new(buf).unwrap();
-        packet.set_source(40000 + (rand::random::<u16>() % 20000));
+        let src_seed = ((seq as u16) ^ dst_port).wrapping_mul(40503);
+        packet.set_source(40000 + (src_seed % 20000));
         packet.set_destination(dst_port);
         packet.set_sequence(seq);
         packet.set_acknowledgement(0);
@@ -337,8 +429,9 @@ struct EngineContext {
     found_targets: Arc<DashMap<(String, u16), FoundObservation>>,
     stats_pps: Arc<AtomicU64>,
     senders: std::sync::Mutex<PacketSenders>,
-    org_lookup: Arc<OrgLookup>,
+    org_lookup: Option<Arc<OrgLookup>>,
     probe_stats: Arc<DashMap<String, OrgProbeStats>>,
+    tuning: EngineTuning,
 }
 
 struct PacketSenders {
@@ -359,21 +452,37 @@ struct Ipv6PacketSenders {
 }
 
 impl EngineContext {
-    fn org_of_ip(&self, ip: &str) -> String {
-        self.org_lookup.lookup(ip)
+    fn resolve_org_label(&self, ip: &str) -> Arc<str> {
+        if !self.tuning.enable_org_lookup {
+            return Arc::from("");
+        }
+
+        self.org_lookup
+            .as_ref()
+            .map(|lookup| Arc::<str>::from(lookup.lookup(ip)))
+            .unwrap_or_else(|| Arc::from(""))
     }
 
     fn mark_probe_attempt(&self, org: &str, kind: ProbeKind) {
+        if !self.tuning.track_org_probe_stats {
+            return;
+        }
         let mut entry = self.probe_stats.entry(org.to_string()).or_default();
         entry.mark_attempt(kind);
     }
 
     fn mark_probe_hit(&self, org: &str, kind: ProbeKind) {
+        if !self.tuning.track_org_probe_stats {
+            return;
+        }
         let mut entry = self.probe_stats.entry(org.to_string()).or_default();
         entry.mark_hit(kind);
     }
 
     fn preferred_ports_for_org(&self, org: &str) -> [u16; 3] {
+        if !self.tuning.track_org_probe_stats {
+            return PREFERRED_PORTS;
+        }
         let mut ports = PREFERRED_PORTS;
         if let Some(stats) = self.probe_stats.get(org) {
             ports.sort_by(|a, b| {
@@ -494,6 +603,7 @@ pub async fn run_agent(master_url: String, concurrency: usize, source_ip_arg: Op
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    let tuning = EngineTuning::from_env();
 
     let agent_id = uuid::Uuid::new_v4().to_string();
     println!(
@@ -523,7 +633,19 @@ pub async fn run_agent(master_url: String, concurrency: usize, source_ip_arg: Op
 
     let public_ip = detect_public_ip(&client).await;
     println!("🌍 [System] Public IP: {}", public_ip);
-    let org_lookup = Arc::new(OrgLookup::load());
+    println!(
+        "⚙️  [Engine] tuning: raw_only={} org_lookup={} shuffle_targets={} burst_threads={} pull_max_targets={} settle_idle_ms={} scan_timeout_ms={}",
+        !tuning.enable_app_connect_fallback,
+        tuning.enable_org_lookup,
+        tuning.shuffle_targets,
+        tuning.burst_sender_threads,
+        tuning.agent_pull_max_targets,
+        tuning.result_settle_idle_ms,
+        tuning.scan_timeout_ms
+    );
+    let org_lookup = tuning
+        .enable_org_lookup
+        .then(|| Arc::new(OrgLookup::load()));
 
     let ipv4_senders = init_ipv4_senders();
     let ipv6_senders = init_ipv6_senders();
@@ -535,9 +657,15 @@ pub async fn run_agent(master_url: String, concurrency: usize, source_ip_arg: Op
         local_ipv6,
         concurrency,
         client: client.clone(),
-        pending_v4: Arc::new(DashMap::with_capacity(20000)),
-        pending_v6: Arc::new(DashMap::with_capacity(20000)),
-        found_targets: Arc::new(DashMap::with_capacity(5000)),
+        pending_v4: Arc::new(DashMap::with_capacity(
+            tuning.agent_pull_max_targets.max(20_000),
+        )),
+        pending_v6: Arc::new(DashMap::with_capacity(
+            tuning.agent_pull_max_targets.max(20_000),
+        )),
+        found_targets: Arc::new(DashMap::with_capacity(
+            (tuning.agent_pull_max_targets / 8).max(5_000),
+        )),
         stats_pps: Arc::new(AtomicU64::new(0)),
         senders: std::sync::Mutex::new(PacketSenders {
             ipv4: ipv4_senders,
@@ -545,6 +673,7 @@ pub async fn run_agent(master_url: String, concurrency: usize, source_ip_arg: Op
         }),
         org_lookup,
         probe_stats: Arc::new(DashMap::new()),
+        tuning,
     });
 
     spawn_receiver_service(ctx.clone());
@@ -659,7 +788,9 @@ fn spawn_ipv4_receivers(ctx: Arc<EngineContext>) {
                             ctx_icmp.mark_probe_hit(target.org.as_ref(), ProbeKind::IcmpEcho);
                         }
                     }
-                } else if packet.get_icmp_type() == IcmpTypes::DestinationUnreachable {
+                } else if !target.strict_icmp_only
+                    && packet.get_icmp_type() == IcmpTypes::DestinationUnreachable
+                {
                     if let Some((src_port, dst_port)) = parse_icmpv4_du_udp_quote(&packet) {
                         let matched = (dst_port == 53 && src_port == target.ticket.udp53_src)
                             || (dst_port == 443 && src_port == target.ticket.udp443_src);
@@ -707,7 +838,7 @@ fn spawn_ipv4_receivers(ctx: Arc<EngineContext>) {
                 let dst_port = packet.get_destination();
                 let matched = (src_port == 53 && dst_port == target.ticket.udp53_src)
                     || (src_port == 443 && dst_port == target.ticket.udp443_src);
-                if matched {
+                if matched && !target.strict_icmp_only {
                     ctx_udp.record_hit(target.ip_text.as_ref(), src_port, 10, AliveReason::Udp);
                     match src_port {
                         53 => ctx_udp.mark_probe_hit(target.org.as_ref(), ProbeKind::Udp53),
@@ -736,7 +867,8 @@ fn spawn_ipv4_receivers(ctx: Arc<EngineContext>) {
                 if StatelessVerifier::verify_tcp_ack(
                     target.ticket.tcp_cookie,
                     packet.get_acknowledgement(),
-                ) {
+                ) && !target.strict_icmp_only
+                {
                     let flags = packet.get_flags();
                     if flags & TcpFlags::ACK != 0 || flags & TcpFlags::RST != 0 {
                         let port = packet.get_source();
@@ -776,7 +908,9 @@ fn spawn_ipv6_receivers(ctx: Arc<EngineContext>) {
                             ctx_icmp.mark_probe_hit(target.org.as_ref(), ProbeKind::IcmpEcho);
                         }
                     }
-                } else if packet.get_icmpv6_type() == Icmpv6Types::DestinationUnreachable {
+                } else if !target.strict_icmp_only
+                    && packet.get_icmpv6_type() == Icmpv6Types::DestinationUnreachable
+                {
                     if let Some((src_port, dst_port)) = parse_icmpv6_du_udp_quote(&packet) {
                         let matched = (dst_port == 53 && src_port == target.ticket.udp53_src)
                             || (dst_port == 443 && src_port == target.ticket.udp443_src);
@@ -824,7 +958,7 @@ fn spawn_ipv6_receivers(ctx: Arc<EngineContext>) {
                 let dst_port = packet.get_destination();
                 let matched = (src_port == 53 && dst_port == target.ticket.udp53_src)
                     || (src_port == 443 && dst_port == target.ticket.udp443_src);
-                if matched {
+                if matched && !target.strict_icmp_only {
                     ctx_udp.record_hit(target.ip_text.as_ref(), src_port, 10, AliveReason::Udp);
                     match src_port {
                         53 => ctx_udp.mark_probe_hit(target.org.as_ref(), ProbeKind::Udp53),
@@ -853,7 +987,8 @@ fn spawn_ipv6_receivers(ctx: Arc<EngineContext>) {
                 if StatelessVerifier::verify_tcp_ack(
                     target.ticket.tcp_cookie,
                     packet.get_acknowledgement(),
-                ) {
+                ) && !target.strict_icmp_only
+                {
                     let flags = packet.get_flags();
                     if flags & TcpFlags::ACK != 0 || flags & TcpFlags::RST != 0 {
                         let port = packet.get_source();
@@ -909,13 +1044,14 @@ fn spawn_heartbeat_service(ctx: Arc<EngineContext>, public_ip: String) {
 
 async fn run_task_loop(ctx: Arc<EngineContext>) {
     loop {
+        let max_targets_param = ctx.tuning.agent_pull_max_targets.to_string();
         let req = ctx
             .client
             .get(format!("{}/api/agent/task", ctx.master_url))
             .query(&[
                 ("agent_id", ctx.agent_id.as_str()),
                 ("wait_ms", "20000"),
-                ("max_targets", "10000"),
+                ("max_targets", max_targets_param.as_str()),
             ]);
         let resp = match req.send().await {
             Ok(r) => r.json::<TaskResponse>().await.unwrap_or(TaskResponse {
@@ -923,6 +1059,8 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
                 batch_id: None,
                 targets: vec![],
                 ports: vec![],
+                use_icmp: false,
+                use_parallel_probes: false,
             }),
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -936,6 +1074,9 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
 
         let batch_size = resp.targets.len();
         let task_ports = resp.ports.clone();
+        let use_icmp = resp.use_icmp;
+        let use_parallel_probes = resp.use_parallel_probes;
+        let strict_icmp_only = use_icmp && !use_parallel_probes;
         let lease_id = resp.task_id.clone();
         let Some(batch_id) = resp.batch_id.clone() else {
             continue;
@@ -954,15 +1095,24 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
         ctx.found_targets.clear();
 
         let (mut prepared_v4, mut prepared_v6, app_targets) =
-            prepare_targets(&ctx, &resp.targets, batch_nonce);
+            prepare_targets(&ctx, &resp.targets, batch_nonce, strict_icmp_only);
 
-        prepared_v4.shuffle(&mut rand::thread_rng());
-        prepared_v6.shuffle(&mut rand::thread_rng());
+        if ctx.tuning.shuffle_targets {
+            prepared_v4.shuffle(&mut rand::thread_rng());
+            prepared_v6.shuffle(&mut rand::thread_rng());
+        }
 
         let ctx_clone = ctx.clone();
         let burst_ports = task_ports.clone();
         if let Err(e) = tokio::task::spawn_blocking(move || {
-            send_multi_protocol_burst(&ctx_clone, &prepared_v4, &prepared_v6, &burst_ports)
+            send_multi_protocol_burst(
+                &ctx_clone,
+                &prepared_v4,
+                &prepared_v6,
+                &burst_ports,
+                use_icmp,
+                strict_icmp_only,
+            )
         })
         .await
         .unwrap()
@@ -970,7 +1120,9 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
             eprintln!("❌ [Engine] Burst Error: {}", e);
         }
 
-        run_app_connect_fallback(ctx.clone(), app_targets, task_ports).await;
+        if ctx.tuning.enable_app_connect_fallback && use_parallel_probes {
+            run_app_connect_fallback(ctx.clone(), app_targets, task_ports).await;
+        }
 
         let settle_start = std::time::Instant::now();
         let mut last_change = settle_start;
@@ -982,8 +1134,8 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
                 last_alive = now_alive;
                 last_change = std::time::Instant::now();
             }
-            if last_change.elapsed() >= Duration::from_millis(RESULT_SETTLE_IDLE_MS)
-                || settle_start.elapsed() >= Duration::from_millis(SCAN_TIMEOUT_MS)
+            if last_change.elapsed() >= Duration::from_millis(ctx.tuning.result_settle_idle_ms)
+                || settle_start.elapsed() >= Duration::from_millis(ctx.tuning.scan_timeout_ms)
             {
                 break;
             }
@@ -997,6 +1149,7 @@ fn prepare_targets(
     ctx: &Arc<EngineContext>,
     targets: &[String],
     batch_nonce: u64,
+    strict_icmp_only: bool,
 ) -> (
     Vec<Arc<PendingTargetV4>>,
     Vec<Arc<PendingTargetV6>>,
@@ -1004,11 +1157,15 @@ fn prepare_targets(
 ) {
     let mut prepared_v4 = Vec::with_capacity(targets.len());
     let mut prepared_v6 = Vec::with_capacity(targets.len());
-    let mut app_targets = Vec::with_capacity(targets.len());
+    let mut app_targets = if ctx.tuning.enable_app_connect_fallback {
+        Vec::with_capacity(targets.len())
+    } else {
+        Vec::new()
+    };
 
     for ip_text in targets {
         let ip_arc: Arc<str> = Arc::from(ip_text.as_str());
-        let org: Arc<str> = Arc::from(ctx.org_of_ip(ip_text));
+        let org = ctx.resolve_org_label(ip_text);
         match IpAddr::from_str(ip_text) {
             Ok(IpAddr::V4(v4)) => {
                 let cookie = StatelessVerifier::generate_cookie(&v4, batch_nonce);
@@ -1023,14 +1180,17 @@ fn prepare_targets(
                         udp53_src: derive_udp_src_port(cookie, false),
                         udp443_src: derive_udp_src_port(cookie, true),
                     },
+                    strict_icmp_only,
                 });
                 ctx.pending_v4.insert(v4, target.clone());
                 prepared_v4.push(target);
-                app_targets.push(AppConnectTarget {
-                    socket_ip: IpAddr::V4(v4),
-                    ip_text: ip_arc,
-                    org,
-                });
+                if ctx.tuning.enable_app_connect_fallback && !strict_icmp_only {
+                    app_targets.push(AppConnectTarget {
+                        socket_ip: IpAddr::V4(v4),
+                        ip_text: ip_arc,
+                        org,
+                    });
+                }
             }
             Ok(IpAddr::V6(v6)) => {
                 let cookie = StatelessVerifier::generate_cookie(&v6, batch_nonce);
@@ -1045,14 +1205,17 @@ fn prepare_targets(
                         udp53_src: derive_udp_src_port(cookie, false),
                         udp443_src: derive_udp_src_port(cookie, true),
                     },
+                    strict_icmp_only,
                 });
                 ctx.pending_v6.insert(v6, target.clone());
                 prepared_v6.push(target);
-                app_targets.push(AppConnectTarget {
-                    socket_ip: IpAddr::V6(v6),
-                    ip_text: ip_arc,
-                    org,
-                });
+                if ctx.tuning.enable_app_connect_fallback && !strict_icmp_only {
+                    app_targets.push(AppConnectTarget {
+                        socket_ip: IpAddr::V6(v6),
+                        ip_text: ip_arc,
+                        org,
+                    });
+                }
             }
             Err(_) => {}
         }
@@ -1126,38 +1289,85 @@ fn send_multi_protocol_burst(
     targets_v4: &[Arc<PendingTargetV4>],
     targets_v6: &[Arc<PendingTargetV6>],
     task_ports: &[u16],
+    use_icmp: bool,
+    strict_icmp_only: bool,
 ) -> Result<(), String> {
-    let mut senders = ctx
-        .senders
-        .lock()
-        .map_err(|_| "sender mutex poisoned".to_string())?;
-
     let dns_payload = PacketFactory::dns_query_payload_google_com();
 
-    if let (Some(local_ipv4), Some(ipv4_senders)) = (ctx.local_ipv4, senders.ipv4.as_mut()) {
-        send_ipv4_burst(
-            ctx,
-            ipv4_senders,
-            local_ipv4,
-            targets_v4,
-            &dns_payload,
-            task_ports,
-        );
+    if let Some(local_ipv4) = ctx.local_ipv4 {
+        if should_parallelize_burst(targets_v4.len(), ctx.tuning.burst_sender_threads) {
+            send_ipv4_burst_parallel(
+                ctx,
+                local_ipv4,
+                targets_v4,
+                &dns_payload,
+                task_ports,
+                use_icmp,
+                strict_icmp_only,
+                ctx.tuning.burst_sender_threads,
+            );
+        } else {
+            let mut senders = ctx
+                .senders
+                .lock()
+                .map_err(|_| "sender mutex poisoned".to_string())?;
+            if let Some(ipv4_senders) = senders.ipv4.as_mut() {
+                send_ipv4_burst_chunk(
+                    ctx,
+                    ipv4_senders,
+                    local_ipv4,
+                    targets_v4,
+                    &dns_payload,
+                    task_ports,
+                    use_icmp,
+                    strict_icmp_only,
+                );
+            } else if !targets_v4.is_empty() {
+                eprintln!(
+                    "⚠️ [Engine] IPv4 raw probe path unavailable; falling back to async connect only."
+                );
+            }
+        }
     } else if !targets_v4.is_empty() {
         eprintln!(
             "⚠️ [Engine] IPv4 raw probe path unavailable; falling back to async connect only."
         );
     }
 
-    if let (Some(local_ipv6), Some(ipv6_senders)) = (ctx.local_ipv6, senders.ipv6.as_mut()) {
-        send_ipv6_burst(
-            ctx,
-            ipv6_senders,
-            local_ipv6,
-            targets_v6,
-            &dns_payload,
-            task_ports,
-        );
+    if let Some(local_ipv6) = ctx.local_ipv6 {
+        if should_parallelize_burst(targets_v6.len(), ctx.tuning.burst_sender_threads) {
+            send_ipv6_burst_parallel(
+                ctx,
+                local_ipv6,
+                targets_v6,
+                &dns_payload,
+                task_ports,
+                use_icmp,
+                strict_icmp_only,
+                ctx.tuning.burst_sender_threads,
+            );
+        } else {
+            let mut senders = ctx
+                .senders
+                .lock()
+                .map_err(|_| "sender mutex poisoned".to_string())?;
+            if let Some(ipv6_senders) = senders.ipv6.as_mut() {
+                send_ipv6_burst_chunk(
+                    ctx,
+                    ipv6_senders,
+                    local_ipv6,
+                    targets_v6,
+                    &dns_payload,
+                    task_ports,
+                    use_icmp,
+                    strict_icmp_only,
+                );
+            } else if !targets_v6.is_empty() {
+                eprintln!(
+                    "⚠️ [Engine] IPv6 raw probe path unavailable; falling back to async connect only."
+                );
+            }
+        }
     } else if !targets_v6.is_empty() {
         eprintln!(
             "⚠️ [Engine] IPv6 raw probe path unavailable; falling back to async connect only."
@@ -1167,28 +1377,103 @@ fn send_multi_protocol_burst(
     Ok(())
 }
 
-fn send_ipv4_burst(
+fn should_parallelize_burst(target_count: usize, configured_threads: usize) -> bool {
+    configured_threads > 1 && target_count >= configured_threads.saturating_mul(256)
+}
+
+fn send_ipv4_burst_parallel(
+    ctx: &Arc<EngineContext>,
+    local_ip: Ipv4Addr,
+    targets: &[Arc<PendingTargetV4>],
+    dns_payload: &[u8],
+    task_ports: &[u16],
+    use_icmp: bool,
+    strict_icmp_only: bool,
+    configured_threads: usize,
+) {
+    let worker_count = configured_threads.min(targets.len()).max(1);
+    let chunk_size = targets.len().div_ceil(worker_count);
+    std::thread::scope(|scope| {
+        for chunk in targets.chunks(chunk_size) {
+            scope.spawn(move || {
+                let Some(mut senders) = init_ipv4_senders() else {
+                    eprintln!("⚠️ [Engine] IPv4 parallel sender init failed.");
+                    return;
+                };
+                send_ipv4_burst_chunk(
+                    ctx,
+                    &mut senders,
+                    local_ip,
+                    chunk,
+                    dns_payload,
+                    task_ports,
+                    use_icmp,
+                    strict_icmp_only,
+                );
+            });
+        }
+    });
+}
+
+fn send_ipv6_burst_parallel(
+    ctx: &Arc<EngineContext>,
+    local_ip: Ipv6Addr,
+    targets: &[Arc<PendingTargetV6>],
+    dns_payload: &[u8],
+    task_ports: &[u16],
+    use_icmp: bool,
+    strict_icmp_only: bool,
+    configured_threads: usize,
+) {
+    let worker_count = configured_threads.min(targets.len()).max(1);
+    let chunk_size = targets.len().div_ceil(worker_count);
+    std::thread::scope(|scope| {
+        for chunk in targets.chunks(chunk_size) {
+            scope.spawn(move || {
+                let Some(mut senders) = init_ipv6_senders() else {
+                    eprintln!("⚠️ [Engine] IPv6 parallel sender init failed.");
+                    return;
+                };
+                send_ipv6_burst_chunk(
+                    ctx,
+                    &mut senders,
+                    local_ip,
+                    chunk,
+                    dns_payload,
+                    task_ports,
+                    use_icmp,
+                    strict_icmp_only,
+                );
+            });
+        }
+    });
+}
+
+fn send_ipv4_burst_chunk(
     ctx: &Arc<EngineContext>,
     senders: &mut Ipv4PacketSenders,
     local_ip: Ipv4Addr,
     targets: &[Arc<PendingTargetV4>],
     dns_payload: &[u8],
     task_ports: &[u16],
+    use_icmp: bool,
+    strict_icmp_only: bool,
 ) {
     let mut tcp_buf = [0u8; 64];
     let mut udp_buf = [0u8; 128];
     let mut icmp_buf = [0u8; 32];
-    let custom_tcp_only = !task_ports.is_empty();
-    let tcp_ports = if custom_tcp_only {
+    let custom_tcp_ports = !task_ports.is_empty();
+    let tcp_ports = if custom_tcp_ports {
         task_ports
     } else {
         default_syn_ports()
     };
+    let mut probes_sent_total = 0u64;
 
     for target in targets {
         let ip_addr = IpAddr::V4(target.ip);
 
-        if !custom_tcp_only {
+        if use_icmp {
             ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::IcmpEcho);
             let icmp_len = PacketFactory::build_icmpv4_echo(
                 &mut icmp_buf,
@@ -1206,62 +1491,94 @@ fn send_ipv4_burst(
             );
         }
 
-        for &port in tcp_ports {
-            let len = PacketFactory::build_tcp_syn(&mut tcp_buf, port, target.ticket.tcp_cookie);
-            let mut tcp_pkt = MutableTcpPacket::new(&mut tcp_buf[..len]).unwrap();
-            let chk =
-                pnet::packet::tcp::ipv4_checksum(&tcp_pkt.to_immutable(), &local_ip, &target.ip);
-            tcp_pkt.set_checksum(chk);
-            let _ = senders.tx_tcp.send_to(tcp_pkt, ip_addr);
+        if !strict_icmp_only {
+            for &port in tcp_ports {
+                let len =
+                    PacketFactory::build_tcp_syn(&mut tcp_buf, port, target.ticket.tcp_cookie);
+                let mut tcp_pkt = MutableTcpPacket::new(&mut tcp_buf[..len]).unwrap();
+                let chk = pnet::packet::tcp::ipv4_checksum(
+                    &tcp_pkt.to_immutable(),
+                    &local_ip,
+                    &target.ip,
+                );
+                tcp_pkt.set_checksum(chk);
+                let _ = senders.tx_tcp.send_to(tcp_pkt, ip_addr);
+            }
+
+            if !custom_tcp_ports {
+                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp53);
+                let len = PacketFactory::build_udp(
+                    &mut udp_buf,
+                    target.ticket.udp53_src,
+                    53,
+                    dns_payload,
+                );
+                let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
+                let chk = pnet::packet::udp::ipv4_checksum(
+                    &udp_pkt.to_immutable(),
+                    &local_ip,
+                    &target.ip,
+                );
+                udp_pkt.set_checksum(chk);
+                let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
+
+                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp443);
+                let len =
+                    PacketFactory::build_udp(&mut udp_buf, target.ticket.udp443_src, 443, &[]);
+                let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
+                let chk = pnet::packet::udp::ipv4_checksum(
+                    &udp_pkt.to_immutable(),
+                    &local_ip,
+                    &target.ip,
+                );
+                udp_pkt.set_checksum(chk);
+                let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
+            }
         }
 
-        if !custom_tcp_only {
-            ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp53);
-            let len =
-                PacketFactory::build_udp(&mut udp_buf, target.ticket.udp53_src, 53, dns_payload);
-            let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
-            let chk =
-                pnet::packet::udp::ipv4_checksum(&udp_pkt.to_immutable(), &local_ip, &target.ip);
-            udp_pkt.set_checksum(chk);
-            let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
+        probes_sent_total += if strict_icmp_only {
+            if use_icmp {
+                1
+            } else {
+                0
+            }
+        } else {
+            (tcp_ports.len() + if use_icmp { 1 } else { 0 } + if custom_tcp_ports { 0 } else { 2 })
+                as u64
+        };
+    }
 
-            ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp443);
-            let len = PacketFactory::build_udp(&mut udp_buf, target.ticket.udp443_src, 443, &[]);
-            let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
-            let chk =
-                pnet::packet::udp::ipv4_checksum(&udp_pkt.to_immutable(), &local_ip, &target.ip);
-            udp_pkt.set_checksum(chk);
-            let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
-        }
-
-        let probes_sent = tcp_ports.len() + if custom_tcp_only { 0 } else { 3 };
+    if probes_sent_total > 0 {
         ctx.stats_pps
-            .fetch_add(probes_sent as u64, Ordering::Relaxed);
+            .fetch_add(probes_sent_total, Ordering::Relaxed);
     }
 }
 
-fn send_ipv6_burst(
+fn send_ipv6_burst_chunk(
     ctx: &Arc<EngineContext>,
     senders: &mut Ipv6PacketSenders,
     local_ip: Ipv6Addr,
     targets: &[Arc<PendingTargetV6>],
     dns_payload: &[u8],
     task_ports: &[u16],
+    use_icmp: bool,
+    strict_icmp_only: bool,
 ) {
     let mut tcp_buf = [0u8; 64];
     let mut udp_buf = [0u8; 128];
     let mut icmp_buf = [0u8; 32];
-    let custom_tcp_only = !task_ports.is_empty();
-    let tcp_ports = if custom_tcp_only {
+    let custom_tcp_ports = !task_ports.is_empty();
+    let tcp_ports = if custom_tcp_ports {
         task_ports
     } else {
         default_syn_ports()
     };
+    let mut probes_sent_total = 0u64;
 
     for target in targets {
         let ip_addr = IpAddr::V6(target.ip);
 
-        if !custom_tcp_only {
+        if use_icmp {
             ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::IcmpEcho);
             let icmp_len = PacketFactory::build_icmpv6_echo(
                 &mut icmp_buf,
@@ -1282,37 +1599,66 @@ fn send_ipv6_burst(
             );
         }
 
-        for &port in tcp_ports {
-            let len = PacketFactory::build_tcp_syn(&mut tcp_buf, port, target.ticket.tcp_cookie);
-            let mut tcp_pkt = MutableTcpPacket::new(&mut tcp_buf[..len]).unwrap();
-            let chk =
-                pnet::packet::tcp::ipv6_checksum(&tcp_pkt.to_immutable(), &local_ip, &target.ip);
-            tcp_pkt.set_checksum(chk);
-            let _ = senders.tx_tcp.send_to(tcp_pkt, ip_addr);
+        if !strict_icmp_only {
+            for &port in tcp_ports {
+                let len =
+                    PacketFactory::build_tcp_syn(&mut tcp_buf, port, target.ticket.tcp_cookie);
+                let mut tcp_pkt = MutableTcpPacket::new(&mut tcp_buf[..len]).unwrap();
+                let chk = pnet::packet::tcp::ipv6_checksum(
+                    &tcp_pkt.to_immutable(),
+                    &local_ip,
+                    &target.ip,
+                );
+                tcp_pkt.set_checksum(chk);
+                let _ = senders.tx_tcp.send_to(tcp_pkt, ip_addr);
+            }
+
+            if !custom_tcp_ports {
+                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp53);
+                let len = PacketFactory::build_udp(
+                    &mut udp_buf,
+                    target.ticket.udp53_src,
+                    53,
+                    dns_payload,
+                );
+                let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
+                let chk = pnet::packet::udp::ipv6_checksum(
+                    &udp_pkt.to_immutable(),
+                    &local_ip,
+                    &target.ip,
+                );
+                udp_pkt.set_checksum(chk);
+                let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
+
+                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp443);
+                let len =
+                    PacketFactory::build_udp(&mut udp_buf, target.ticket.udp443_src, 443, &[]);
+                let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
+                let chk = pnet::packet::udp::ipv6_checksum(
+                    &udp_pkt.to_immutable(),
+                    &local_ip,
+                    &target.ip,
+                );
+                udp_pkt.set_checksum(chk);
+                let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
+            }
         }
 
-        if !custom_tcp_only {
-            ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp53);
-            let len =
-                PacketFactory::build_udp(&mut udp_buf, target.ticket.udp53_src, 53, dns_payload);
-            let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
-            let chk =
-                pnet::packet::udp::ipv6_checksum(&udp_pkt.to_immutable(), &local_ip, &target.ip);
-            udp_pkt.set_checksum(chk);
-            let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
+        probes_sent_total += if strict_icmp_only {
+            if use_icmp {
+                1
+            } else {
+                0
+            }
+        } else {
+            (tcp_ports.len() + if use_icmp { 1 } else { 0 } + if custom_tcp_ports { 0 } else { 2 })
+                as u64
+        };
+    }
 
-            ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp443);
-            let len = PacketFactory::build_udp(&mut udp_buf, target.ticket.udp443_src, 443, &[]);
-            let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
-            let chk =
-                pnet::packet::udp::ipv6_checksum(&udp_pkt.to_immutable(), &local_ip, &target.ip);
-            udp_pkt.set_checksum(chk);
-            let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
-        }
-
-        let probes_sent = tcp_ports.len() + if custom_tcp_only { 0 } else { 3 };
+    if probes_sent_total > 0 {
         ctx.stats_pps
-            .fetch_add(probes_sent as u64, Ordering::Relaxed);
+            .fetch_add(probes_sent_total, Ordering::Relaxed);
     }
 }
 

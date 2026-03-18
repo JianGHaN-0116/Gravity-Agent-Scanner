@@ -3,11 +3,21 @@ use crate::models::AgentHeartbeat;
 use crate::org_lookup::OrgLookup;
 use dashmap::DashMap;
 use std::collections::HashMap;
+use std::env;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
 const BUILTIN_ADMIN_USERNAME: &str = "realtime";
 const BUILTIN_ADMIN_PASSWORD: &str = "realtime";
+const DEFAULT_RESULT_QUEUE_SIZE: usize = 16_384;
+
+fn result_queue_size() -> usize {
+    env::var("GRAVITY_RESULT_QUEUE_SIZE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_RESULT_QUEUE_SIZE)
+        .clamp(1024, 131_072)
+}
 
 /// 用户角色
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +57,7 @@ pub struct AppState {
     /// 结果写入队列（有界，避免无限 tokio::spawn）
     pub result_sender: mpsc::Sender<crate::models::SubmitResultRequest>,
     pub result_receiver: Mutex<mpsc::Receiver<crate::models::SubmitResultRequest>>,
-    pub org_lookup: OrgLookup,
+    pub org_lookup: Option<OrgLookup>,
     /// 管理员凭据
     pub admin_username: String,
     pub admin_password: String,
@@ -58,12 +68,12 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         db: Database,
-        org_lookup: OrgLookup,
+        org_lookup: Option<OrgLookup>,
         admin_username: String,
         admin_password: String,
         regular_users: HashMap<String, String>,
     ) -> Self {
-        let (result_tx, result_rx) = mpsc::channel(4096);
+        let (result_tx, result_rx) = mpsc::channel(result_queue_size());
         Self {
             db,
             agents: DashMap::new(),
@@ -123,7 +133,7 @@ impl AppState {
 
                     if let Err(e) = state
                         .db
-                        .save_results(&req, &state.org_lookup, scanned_count)
+                        .save_results(&req, state.org_lookup.as_ref(), scanned_count)
                         .await
                     {
                         eprintln!("❌ [ResultWorker-{}] save_results failed: {}", worker_id, e);

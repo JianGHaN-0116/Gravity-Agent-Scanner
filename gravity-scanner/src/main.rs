@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
+use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -11,6 +12,17 @@ mod models;
 mod org_lookup;
 mod state;
 mod web_assets;
+
+fn read_env_bool(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -94,7 +106,8 @@ async fn main() {
                     eprintln!("⚠️  [DB] {}  (failed to read batches: {})", db_url, e);
                 }
             }
-            let org_lookup = org_lookup::OrgLookup::load();
+            let org_lookup =
+                read_env_bool("GRAVITY_SAVE_RESULT_ORG", false).then(org_lookup::OrgLookup::load);
 
             // 解析普通用户列表
             let mut regular_users: HashMap<String, String> = HashMap::new();

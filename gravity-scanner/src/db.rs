@@ -3,6 +3,8 @@ use crate::org_lookup::OrgLookup;
 use dashmap::DashMap;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{QueryBuilder, Row};
+use std::env;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +12,29 @@ use tokio::fs;
 use uuid::Uuid;
 
 // SQLite SQLITE_MAX_VARIABLE_NUMBER = 32766; each row uses 7 binds → max 4680 rows/INSERT
-const DB_WRITE_CHUNK_SIZE: usize = 500;
+const DEFAULT_DB_WRITE_CHUNK_SIZE: usize = 4_600;
+const MAX_DB_WRITE_CHUNK_SIZE: usize = 4_600;
+const IPV6_CURSOR_DONE: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+fn save_result_org_enabled() -> bool {
+    env::var("GRAVITY_SAVE_RESULT_ORG")
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn db_write_chunk_size() -> usize {
+    env::var("GRAVITY_DB_WRITE_CHUNK_SIZE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_DB_WRITE_CHUNK_SIZE)
+        .clamp(64, MAX_DB_WRITE_CHUNK_SIZE)
+}
 
 fn alive_reason_priority(reason: &str) -> u8 {
     match reason {
@@ -22,12 +46,91 @@ fn alive_reason_priority(reason: &str) -> u8 {
     }
 }
 
+fn ipv4_host_count_i64(start_ip: i64, end_ip: i64) -> i64 {
+    end_ip.saturating_sub(start_ip).saturating_add(1)
+}
+
+fn append_ipv4_targets(targets: &mut Vec<String>, start_ip: i64, end_ip: i64) {
+    if end_ip < start_ip {
+        return;
+    }
+
+    let count = ipv4_host_count_i64(start_ip, end_ip).max(0) as usize;
+    targets.reserve(count);
+    for ip in start_ip..=end_ip {
+        targets.push(Ipv4Addr::from(ip as u32).to_string());
+    }
+}
+
+fn ipv6_hex_to_u128(hex: &str) -> Option<u128> {
+    u128::from_str_radix(hex, 16).ok()
+}
+
+fn ipv6_u128_to_hex(value: u128) -> String {
+    format!("{value:032x}")
+}
+
+fn ipv6_next_cursor_hex(last: u128) -> String {
+    if last == u128::MAX {
+        IPV6_CURSOR_DONE.to_string()
+    } else {
+        ipv6_u128_to_hex(last + 1)
+    }
+}
+
+fn ipv6_host_count_i64(start_ip: &str, end_ip: &str) -> i64 {
+    let Some(start) = ipv6_hex_to_u128(start_ip) else {
+        return 0;
+    };
+    let Some(end) = ipv6_hex_to_u128(end_ip) else {
+        return 0;
+    };
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let diff = end.saturating_sub(start);
+    if diff >= i64::MAX as u128 {
+        i64::MAX
+    } else {
+        (diff as i64).saturating_add(1)
+    }
+}
+
+fn append_ipv6_targets(targets: &mut Vec<String>, start_ip: &str, end_ip: &str) {
+    let Some(start) = ipv6_hex_to_u128(start_ip) else {
+        return;
+    };
+    let Some(end) = ipv6_hex_to_u128(end_ip) else {
+        return;
+    };
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let count = end.saturating_sub(start).saturating_add(1);
+    let reserve = usize::try_from(count).unwrap_or(usize::MAX);
+    targets.reserve(reserve);
+    let mut current = start;
+    loop {
+        targets.push(Ipv6Addr::from(current).to_string());
+        if current == end {
+            break;
+        }
+        current = current.saturating_add(1);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LeasedTaskBundle {
     pub lease_id: String,
     pub batch_id: String,
     pub targets: Vec<String>,
     pub ports: Vec<u16>,
+    pub use_icmp: bool,
+    pub use_parallel_probes: bool,
 }
 
 #[derive(Clone)]
@@ -65,7 +168,9 @@ impl Database {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 submitted_by TEXT NOT NULL DEFAULT 'unknown',
                 priority INTEGER NOT NULL DEFAULT 1,
-                scan_ports TEXT
+                scan_ports TEXT,
+                scan_icmp INTEGER NOT NULL DEFAULT 0,
+                scan_parallel_probes INTEGER NOT NULL DEFAULT 1
             );
             "#,
         )
@@ -85,6 +190,14 @@ impl Database {
         let _ = sqlx::query("ALTER TABLE batches ADD COLUMN scan_ports TEXT")
             .execute(&master_pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE batches ADD COLUMN scan_icmp INTEGER NOT NULL DEFAULT 0")
+            .execute(&master_pool)
+            .await;
+        let _ = sqlx::query(
+            "ALTER TABLE batches ADD COLUMN scan_parallel_probes INTEGER NOT NULL DEFAULT 1",
+        )
+        .execute(&master_pool)
+        .await;
 
         // 持久化任务队列（支持租约与重试）
         sqlx::query(
@@ -109,6 +222,68 @@ impl Database {
                 ON scan_tasks(batch_id);
             CREATE INDEX IF NOT EXISTS idx_scan_tasks_lease
                 ON scan_tasks(lease_id);
+            CREATE TABLE IF NOT EXISTS scan_task_ranges (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                start_ip INTEGER NOT NULL,
+                end_ip INTEGER NOT NULL,
+                next_ip INTEGER NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 1,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, start_ip, end_ip)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_task_ranges_batch
+                ON scan_task_ranges(batch_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_scan_task_ranges_next
+                ON scan_task_ranges(batch_id, next_ip, end_ip);
+            CREATE TABLE IF NOT EXISTS scan_task_ipv6_ranges (
+                id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                start_ip TEXT NOT NULL,
+                end_ip TEXT NOT NULL,
+                next_ip TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 1,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(batch_id, start_ip, end_ip)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_task_ipv6_ranges_batch
+                ON scan_task_ipv6_ranges(batch_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_scan_task_ipv6_ranges_next
+                ON scan_task_ipv6_ranges(batch_id, next_ip, end_ip);
+            CREATE TABLE IF NOT EXISTS scan_range_leases (
+                id TEXT PRIMARY KEY,
+                lease_id TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                range_task_id TEXT NOT NULL,
+                start_ip INTEGER NOT NULL,
+                end_ip INTEGER NOT NULL,
+                lease_owner TEXT,
+                lease_until INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_range_leases_lease
+                ON scan_range_leases(lease_id);
+            CREATE INDEX IF NOT EXISTS idx_scan_range_leases_batch
+                ON scan_range_leases(batch_id, lease_until, created_at);
+            CREATE TABLE IF NOT EXISTS scan_ipv6_range_leases (
+                id TEXT PRIMARY KEY,
+                lease_id TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                range_task_id TEXT NOT NULL,
+                start_ip TEXT NOT NULL,
+                end_ip TEXT NOT NULL,
+                lease_owner TEXT,
+                lease_until INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_ipv6_range_leases_lease
+                ON scan_ipv6_range_leases(lease_id);
+            CREATE INDEX IF NOT EXISTS idx_scan_ipv6_range_leases_batch
+                ON scan_ipv6_range_leases(batch_id, lease_until, created_at);
             "#,
         )
         .execute(&master_pool)
@@ -194,7 +369,7 @@ impl Database {
     pub async fn create_batch(&self, batch: Batch) -> Result<(), sqlx::Error> {
         let _ = self.get_batch_pool(&batch.id).await?;
         sqlx::query(
-            "INSERT INTO batches (id, name, status, total_targets, scanned_targets, alive_targets, created_at, submitted_by, priority, scan_ports) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO batches (id, name, status, total_targets, scanned_targets, alive_targets, created_at, submitted_by, priority, scan_ports, scan_icmp, scan_parallel_probes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&batch.id)
         .bind(&batch.name)
@@ -206,6 +381,8 @@ impl Database {
         .bind(&batch.submitted_by)
         .bind(batch.priority)
         .bind(&batch.scan_ports)
+        .bind(batch.scan_icmp)
+        .bind(batch.scan_parallel_probes)
         .execute(&self.master_pool)
         .await?;
         Ok(())
@@ -233,6 +410,7 @@ impl Database {
     }
 
     pub async fn get_batches(&self) -> Result<Vec<Batch>, sqlx::Error> {
+        let now_ts = chrono::Utc::now().timestamp();
         let rows = sqlx::query_as::<_, Batch>(
             "SELECT
                 b.id,
@@ -245,23 +423,27 @@ impl Database {
                 b.submitted_by,
                 b.priority,
                 b.scan_ports,
-                COALESCE(SUM(CASE WHEN st.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_tasks,
-                COALESCE(SUM(CASE WHEN st.status = 'leased' THEN 1 ELSE 0 END), 0) AS leased_tasks
+                b.scan_icmp,
+                b.scan_parallel_probes,
+                (
+                    COALESCE((SELECT COUNT(*) FROM scan_tasks st WHERE st.batch_id = b.id AND st.status = 'pending'), 0) +
+                    COALESCE((SELECT COUNT(*) FROM scan_task_ranges sr WHERE sr.batch_id = b.id AND sr.next_ip <= sr.end_ip), 0) +
+                    COALESCE((SELECT COUNT(*) FROM scan_range_leases rl WHERE rl.batch_id = b.id AND rl.lease_until < ?), 0) +
+                    COALESCE((SELECT COUNT(*) FROM scan_task_ipv6_ranges sr6 WHERE sr6.batch_id = b.id AND sr6.next_ip <= sr6.end_ip), 0) +
+                    COALESCE((SELECT COUNT(*) FROM scan_ipv6_range_leases rl6 WHERE rl6.batch_id = b.id AND rl6.lease_until < ?), 0)
+                ) AS pending_tasks,
+                (
+                    COALESCE((SELECT COUNT(*) FROM scan_tasks st WHERE st.batch_id = b.id AND st.status = 'leased'), 0) +
+                    COALESCE((SELECT COUNT(*) FROM scan_range_leases rl WHERE rl.batch_id = b.id AND rl.lease_until >= ?), 0) +
+                    COALESCE((SELECT COUNT(*) FROM scan_ipv6_range_leases rl6 WHERE rl6.batch_id = b.id AND rl6.lease_until >= ?), 0)
+                ) AS leased_tasks
              FROM batches b
-             LEFT JOIN scan_tasks st ON st.batch_id = b.id
-             GROUP BY
-                b.id,
-                b.name,
-                b.status,
-                b.total_targets,
-                b.scanned_targets,
-                b.alive_targets,
-                b.created_at,
-                b.submitted_by,
-                b.priority,
-                b.scan_ports
              ORDER BY b.created_at DESC",
         )
+        .bind(now_ts)
+        .bind(now_ts)
+        .bind(now_ts)
+        .bind(now_ts)
             .fetch_all(&self.master_pool)
             .await?;
         Ok(rows)
@@ -280,7 +462,8 @@ impl Database {
         let mut tx = self.master_pool.begin().await?;
         let mut inserted = 0usize;
 
-        for chunk in targets.chunks(DB_WRITE_CHUNK_SIZE) {
+        let write_chunk_size = db_write_chunk_size();
+        for chunk in targets.chunks(write_chunk_size) {
             let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT OR IGNORE INTO scan_tasks \
                  (id, batch_id, target_ip, priority, status, lease_until, updated_at) ",
@@ -300,6 +483,78 @@ impl Database {
 
         tx.commit().await?;
         Ok(inserted)
+    }
+
+    pub async fn enqueue_ipv4_range(
+        &self,
+        batch_id: &str,
+        priority: i64,
+        start_ip: u32,
+        end_ip: u32,
+    ) -> Result<i64, sqlx::Error> {
+        let (start_ip, end_ip) = if start_ip <= end_ip {
+            (start_ip as i64, end_ip as i64)
+        } else {
+            (end_ip as i64, start_ip as i64)
+        };
+        let host_count = ipv4_host_count_i64(start_ip, end_ip);
+
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO scan_task_ranges \
+             (id, batch_id, start_ip, end_ip, next_ip, priority, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(batch_id)
+        .bind(start_ip)
+        .bind(end_ip)
+        .bind(start_ip)
+        .bind(priority)
+        .execute(&self.master_pool)
+        .await?;
+
+        Ok(if res.rows_affected() > 0 {
+            host_count
+        } else {
+            0
+        })
+    }
+
+    pub async fn enqueue_ipv6_range(
+        &self,
+        batch_id: &str,
+        priority: i64,
+        start_ip: &str,
+        end_ip: &str,
+    ) -> Result<i64, sqlx::Error> {
+        let (start_ip, end_ip) = match (ipv6_hex_to_u128(start_ip), ipv6_hex_to_u128(end_ip)) {
+            (Some(start), Some(end)) if start <= end => {
+                (ipv6_u128_to_hex(start), ipv6_u128_to_hex(end))
+            }
+            (Some(start), Some(end)) => (ipv6_u128_to_hex(end), ipv6_u128_to_hex(start)),
+            _ => return Ok(0),
+        };
+        let host_count = ipv6_host_count_i64(&start_ip, &end_ip);
+
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO scan_task_ipv6_ranges \
+             (id, batch_id, start_ip, end_ip, next_ip, priority, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(batch_id)
+        .bind(&start_ip)
+        .bind(&end_ip)
+        .bind(&start_ip)
+        .bind(priority)
+        .execute(&self.master_pool)
+        .await?;
+
+        Ok(if res.rows_affected() > 0 {
+            host_count
+        } else {
+            0
+        })
     }
 
     pub async fn lease_tasks(
@@ -341,13 +596,73 @@ impl Database {
 
         let outcome = async {
             let batch_row = sqlx::query(
-                "SELECT st.batch_id, COALESCE(b.scan_ports, '') AS scan_ports
-                 FROM scan_tasks st
-                 LEFT JOIN batches b ON b.id = st.batch_id
-                 WHERE (st.status = 'pending' OR (st.status = 'leased' AND st.lease_until < ?))
-                 ORDER BY st.priority DESC, st.created_at ASC
+                "SELECT batch_id, scan_ports, scan_icmp, scan_parallel_probes
+                 FROM (
+                    SELECT
+                        st.batch_id AS batch_id,
+                        COALESCE(b.scan_ports, '') AS scan_ports,
+                        COALESCE(b.scan_icmp, 0) AS scan_icmp,
+                        COALESCE(b.scan_parallel_probes, 1) AS scan_parallel_probes,
+                        b.priority AS priority,
+                        st.created_at AS created_at
+                    FROM scan_tasks st
+                    LEFT JOIN batches b ON b.id = st.batch_id
+                    WHERE lower(COALESCE(b.status, 'running')) = 'running'
+                      AND (st.status = 'pending' OR (st.status = 'leased' AND st.lease_until < ?))
+                    UNION ALL
+                    SELECT
+                        sr.batch_id AS batch_id,
+                        COALESCE(b.scan_ports, '') AS scan_ports,
+                        COALESCE(b.scan_icmp, 0) AS scan_icmp,
+                        COALESCE(b.scan_parallel_probes, 1) AS scan_parallel_probes,
+                        b.priority AS priority,
+                        sr.created_at AS created_at
+                    FROM scan_task_ranges sr
+                    LEFT JOIN batches b ON b.id = sr.batch_id
+                    WHERE lower(COALESCE(b.status, 'running')) = 'running'
+                      AND sr.next_ip <= sr.end_ip
+                    UNION ALL
+                    SELECT
+                        rl.batch_id AS batch_id,
+                        COALESCE(b.scan_ports, '') AS scan_ports,
+                        COALESCE(b.scan_icmp, 0) AS scan_icmp,
+                        COALESCE(b.scan_parallel_probes, 1) AS scan_parallel_probes,
+                        b.priority AS priority,
+                        rl.created_at AS created_at
+                    FROM scan_range_leases rl
+                    LEFT JOIN batches b ON b.id = rl.batch_id
+                    WHERE lower(COALESCE(b.status, 'running')) = 'running'
+                      AND rl.lease_until < ?
+                    UNION ALL
+                    SELECT
+                        sr6.batch_id AS batch_id,
+                        COALESCE(b.scan_ports, '') AS scan_ports,
+                        COALESCE(b.scan_icmp, 0) AS scan_icmp,
+                        COALESCE(b.scan_parallel_probes, 1) AS scan_parallel_probes,
+                        b.priority AS priority,
+                        sr6.created_at AS created_at
+                    FROM scan_task_ipv6_ranges sr6
+                    LEFT JOIN batches b ON b.id = sr6.batch_id
+                    WHERE lower(COALESCE(b.status, 'running')) = 'running'
+                      AND sr6.next_ip <= sr6.end_ip
+                    UNION ALL
+                    SELECT
+                        rl6.batch_id AS batch_id,
+                        COALESCE(b.scan_ports, '') AS scan_ports,
+                        COALESCE(b.scan_icmp, 0) AS scan_icmp,
+                        COALESCE(b.scan_parallel_probes, 1) AS scan_parallel_probes,
+                        b.priority AS priority,
+                        rl6.created_at AS created_at
+                    FROM scan_ipv6_range_leases rl6
+                    LEFT JOIN batches b ON b.id = rl6.batch_id
+                    WHERE lower(COALESCE(b.status, 'running')) = 'running'
+                      AND rl6.lease_until < ?
+                 ) candidates
+                 ORDER BY priority DESC, created_at ASC
                  LIMIT 1",
             )
+            .bind(now_ts)
+            .bind(now_ts)
             .bind(now_ts)
             .fetch_optional(&mut *conn)
             .await?;
@@ -357,47 +672,318 @@ impl Database {
             };
             let batch_id: String = row.get("batch_id");
             let scan_ports_raw: String = row.get("scan_ports");
+            let use_icmp: bool = row.get("scan_icmp");
+            let use_parallel_probes: bool = row.get("scan_parallel_probes");
             let lease_id = Uuid::new_v4().to_string();
+            let mut remaining = max_targets;
+            let mut targets = Vec::with_capacity(max_targets as usize);
 
-            sqlx::query(
-                "UPDATE scan_tasks
-                 SET status='leased',
-                     lease_id=?,
-                     lease_owner=?,
-                     lease_until=?,
-                     attempts=attempts + 1,
-                     updated_at=CURRENT_TIMESTAMP
-                 WHERE id IN (
-                    SELECT id FROM scan_tasks
-                    WHERE batch_id=?
-                      AND (status='pending' OR (status='leased' AND lease_until < ?))
-                    ORDER BY created_at ASC
-                    LIMIT ?
-                 )",
-            )
-            .bind(&lease_id)
-            .bind(agent_id)
-            .bind(lease_until)
-            .bind(&batch_id)
-            .bind(now_ts)
-            .bind(max_targets)
-            .execute(&mut *conn)
-            .await?;
+            if remaining > 0 {
+                sqlx::query(
+                    "UPDATE scan_tasks
+                     SET status='leased',
+                         lease_id=?,
+                         lease_owner=?,
+                         lease_until=?,
+                         attempts=attempts + 1,
+                         updated_at=CURRENT_TIMESTAMP
+                     WHERE id IN (
+                        SELECT id FROM scan_tasks
+                        WHERE batch_id=?
+                          AND (status='pending' OR (status='leased' AND lease_until < ?))
+                        ORDER BY created_at ASC
+                        LIMIT ?
+                     )",
+                )
+                .bind(&lease_id)
+                .bind(agent_id)
+                .bind(lease_until)
+                .bind(&batch_id)
+                .bind(now_ts)
+                .bind(remaining)
+                .execute(&mut *conn)
+                .await?;
 
-            let leased_rows = sqlx::query(
-                "SELECT target_ip FROM scan_tasks WHERE lease_id = ? ORDER BY created_at ASC",
-            )
-            .bind(&lease_id)
-            .fetch_all(&mut *conn)
-            .await?;
+                let leased_rows = sqlx::query(
+                    "SELECT target_ip FROM scan_tasks WHERE lease_id = ? ORDER BY created_at ASC",
+                )
+                .bind(&lease_id)
+                .fetch_all(&mut *conn)
+                .await?;
+                for row in leased_rows {
+                    targets.push(row.get::<String, _>("target_ip"));
+                }
+                remaining -= targets.len() as i64;
+            }
 
-            if leased_rows.is_empty() {
+            if remaining > 0 {
+                let expired_range_rows = sqlx::query(
+                    "SELECT id, range_task_id, start_ip, end_ip
+                     FROM scan_range_leases
+                     WHERE batch_id = ?
+                       AND lease_until < ?
+                     ORDER BY created_at ASC",
+                )
+                .bind(&batch_id)
+                .bind(now_ts)
+                .fetch_all(&mut *conn)
+                .await?;
+
+                for row in expired_range_rows {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let row_id: String = row.get("id");
+                    let range_task_id: String = row.get("range_task_id");
+                    let start_ip: i64 = row.get("start_ip");
+                    let end_ip: i64 = row.get("end_ip");
+                    let available = ipv4_host_count_i64(start_ip, end_ip);
+                    let take = remaining.min(available);
+                    if take <= 0 {
+                        continue;
+                    }
+
+                    let lease_end = start_ip + take - 1;
+                    if take == available {
+                        sqlx::query(
+                            "UPDATE scan_range_leases
+                             SET lease_id = ?, lease_owner = ?, lease_until = ?, updated_at = CURRENT_TIMESTAMP
+                             WHERE id = ?",
+                        )
+                        .bind(&lease_id)
+                        .bind(agent_id)
+                        .bind(lease_until)
+                        .bind(&row_id)
+                        .execute(&mut *conn)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE scan_range_leases
+                             SET start_ip = ?, updated_at = CURRENT_TIMESTAMP
+                             WHERE id = ?",
+                        )
+                        .bind(lease_end + 1)
+                        .bind(&row_id)
+                        .execute(&mut *conn)
+                        .await?;
+                        sqlx::query(
+                            "INSERT INTO scan_range_leases
+                             (id, lease_id, batch_id, range_task_id, start_ip, end_ip, lease_owner, lease_until, updated_at)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                        )
+                        .bind(Uuid::new_v4().to_string())
+                        .bind(&lease_id)
+                        .bind(&batch_id)
+                        .bind(&range_task_id)
+                        .bind(start_ip)
+                        .bind(lease_end)
+                        .bind(agent_id)
+                        .bind(lease_until)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+
+                    append_ipv4_targets(&mut targets, start_ip, lease_end);
+                    remaining -= take;
+                }
+            }
+
+            if remaining > 0 {
+                let expired_ipv6_range_rows = sqlx::query(
+                    "SELECT id, range_task_id, start_ip, end_ip
+                     FROM scan_ipv6_range_leases
+                     WHERE batch_id = ?
+                       AND lease_until < ?
+                     ORDER BY created_at ASC",
+                )
+                .bind(&batch_id)
+                .bind(now_ts)
+                .fetch_all(&mut *conn)
+                .await?;
+
+                for row in expired_ipv6_range_rows {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let row_id: String = row.get("id");
+                    let range_task_id: String = row.get("range_task_id");
+                    let start_ip: String = row.get("start_ip");
+                    let end_ip: String = row.get("end_ip");
+                    let available = ipv6_host_count_i64(&start_ip, &end_ip);
+                    let take = remaining.min(available);
+                    if take <= 0 {
+                        continue;
+                    }
+
+                    let Some(start_u128) = ipv6_hex_to_u128(&start_ip) else {
+                        continue;
+                    };
+                    let lease_end = start_u128.saturating_add(take as u128).saturating_sub(1);
+                    let lease_end_hex = ipv6_u128_to_hex(lease_end);
+                    if take == available {
+                        sqlx::query(
+                            "UPDATE scan_ipv6_range_leases
+                             SET lease_id = ?, lease_owner = ?, lease_until = ?, updated_at = CURRENT_TIMESTAMP
+                             WHERE id = ?",
+                        )
+                        .bind(&lease_id)
+                        .bind(agent_id)
+                        .bind(lease_until)
+                        .bind(&row_id)
+                        .execute(&mut *conn)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE scan_ipv6_range_leases
+                             SET start_ip = ?, updated_at = CURRENT_TIMESTAMP
+                             WHERE id = ?",
+                        )
+                        .bind(ipv6_next_cursor_hex(lease_end))
+                        .bind(&row_id)
+                        .execute(&mut *conn)
+                        .await?;
+                        sqlx::query(
+                            "INSERT INTO scan_ipv6_range_leases
+                             (id, lease_id, batch_id, range_task_id, start_ip, end_ip, lease_owner, lease_until, updated_at)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                        )
+                        .bind(Uuid::new_v4().to_string())
+                        .bind(&lease_id)
+                        .bind(&batch_id)
+                        .bind(&range_task_id)
+                        .bind(&start_ip)
+                        .bind(&lease_end_hex)
+                        .bind(agent_id)
+                        .bind(lease_until)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+
+                    append_ipv6_targets(&mut targets, &start_ip, &lease_end_hex);
+                    remaining -= take;
+                }
+            }
+
+            if remaining > 0 {
+                let fresh_range_rows = sqlx::query(
+                    "SELECT id, next_ip, end_ip
+                     FROM scan_task_ranges
+                     WHERE batch_id = ?
+                       AND next_ip <= end_ip
+                     ORDER BY created_at ASC",
+                )
+                .bind(&batch_id)
+                .fetch_all(&mut *conn)
+                .await?;
+
+                for row in fresh_range_rows {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let row_id: String = row.get("id");
+                    let next_ip: i64 = row.get("next_ip");
+                    let end_ip: i64 = row.get("end_ip");
+                    let available = ipv4_host_count_i64(next_ip, end_ip);
+                    let take = remaining.min(available);
+                    if take <= 0 {
+                        continue;
+                    }
+
+                    let lease_end = next_ip + take - 1;
+                    sqlx::query(
+                        "UPDATE scan_task_ranges
+                         SET next_ip = ?, updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ?",
+                    )
+                    .bind(lease_end + 1)
+                    .bind(&row_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO scan_range_leases
+                         (id, lease_id, batch_id, range_task_id, start_ip, end_ip, lease_owner, lease_until, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(&lease_id)
+                    .bind(&batch_id)
+                    .bind(&row_id)
+                    .bind(next_ip)
+                    .bind(lease_end)
+                    .bind(agent_id)
+                    .bind(lease_until)
+                    .execute(&mut *conn)
+                    .await?;
+
+                    append_ipv4_targets(&mut targets, next_ip, lease_end);
+                    remaining -= take;
+                }
+            }
+
+            if remaining > 0 {
+                let fresh_ipv6_range_rows = sqlx::query(
+                    "SELECT id, next_ip, end_ip
+                     FROM scan_task_ipv6_ranges
+                     WHERE batch_id = ?
+                       AND next_ip <= end_ip
+                     ORDER BY created_at ASC",
+                )
+                .bind(&batch_id)
+                .fetch_all(&mut *conn)
+                .await?;
+
+                for row in fresh_ipv6_range_rows {
+                    if remaining <= 0 {
+                        break;
+                    }
+                    let row_id: String = row.get("id");
+                    let next_ip: String = row.get("next_ip");
+                    let end_ip: String = row.get("end_ip");
+                    let available = ipv6_host_count_i64(&next_ip, &end_ip);
+                    let take = remaining.min(available);
+                    if take <= 0 {
+                        continue;
+                    }
+
+                    let Some(next_u128) = ipv6_hex_to_u128(&next_ip) else {
+                        continue;
+                    };
+                    let lease_end = next_u128.saturating_add(take as u128).saturating_sub(1);
+                    let lease_end_hex = ipv6_u128_to_hex(lease_end);
+                    sqlx::query(
+                        "UPDATE scan_task_ipv6_ranges
+                         SET next_ip = ?, updated_at = CURRENT_TIMESTAMP
+                         WHERE id = ?",
+                    )
+                    .bind(ipv6_next_cursor_hex(lease_end))
+                    .bind(&row_id)
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO scan_ipv6_range_leases
+                         (id, lease_id, batch_id, range_task_id, start_ip, end_ip, lease_owner, lease_until, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(&lease_id)
+                    .bind(&batch_id)
+                    .bind(&row_id)
+                    .bind(&next_ip)
+                    .bind(&lease_end_hex)
+                    .bind(agent_id)
+                    .bind(lease_until)
+                    .execute(&mut *conn)
+                    .await?;
+
+                    append_ipv6_targets(&mut targets, &next_ip, &lease_end_hex);
+                    remaining -= take;
+                }
+            }
+
+            if targets.is_empty() {
                 return Ok(None);
             }
-            let targets = leased_rows
-                .into_iter()
-                .map(|r| r.get::<String, _>("target_ip"))
-                .collect::<Vec<_>>();
+
             let ports = scan_ports_from_csv(Some(scan_ports_raw.as_str()));
 
             Ok(Some(LeasedTaskBundle {
@@ -405,6 +991,8 @@ impl Database {
                 batch_id,
                 targets,
                 ports,
+                use_icmp,
+                use_parallel_probes,
             }))
         }
         .await;
@@ -424,37 +1012,110 @@ impl Database {
     pub async fn ack_lease(&self, lease_id: &str, agent_id: &str) -> Result<i64, sqlx::Error> {
         let mut backoff_ms: u64 = 25;
         for attempt in 0..8 {
-            let res = sqlx::query("DELETE FROM scan_tasks WHERE lease_id = ? AND lease_owner = ?")
+            let mut conn = match self.master_pool.acquire().await {
+                Ok(conn) => conn,
+                Err(e) => return Err(e),
+            };
+            let tx_res = async {
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+                let range_count_row = sqlx::query(
+                    "SELECT COALESCE(SUM((end_ip - start_ip) + 1), 0) AS cnt
+                     FROM scan_range_leases
+                     WHERE lease_id = ? AND lease_owner = ?",
+                )
                 .bind(lease_id)
                 .bind(agent_id)
-                .execute(&self.master_pool)
-                .await;
-            match res {
-                Ok(done) => return Ok(done.rows_affected() as i64),
+                .fetch_one(&mut *conn)
+                .await?;
+                let range_count: i64 = range_count_row.get("cnt");
+                let ipv6_range_rows = sqlx::query(
+                    "SELECT start_ip, end_ip
+                     FROM scan_ipv6_range_leases
+                     WHERE lease_id = ? AND lease_owner = ?",
+                )
+                .bind(lease_id)
+                .bind(agent_id)
+                .fetch_all(&mut *conn)
+                .await?;
+                let ipv6_range_count = ipv6_range_rows.iter().fold(0i64, |acc, row| {
+                    let start_ip: String = row.get("start_ip");
+                    let end_ip: String = row.get("end_ip");
+                    acc.saturating_add(ipv6_host_count_i64(&start_ip, &end_ip))
+                });
+
+                let single_res =
+                    sqlx::query("DELETE FROM scan_tasks WHERE lease_id = ? AND lease_owner = ?")
+                        .bind(lease_id)
+                        .bind(agent_id)
+                        .execute(&mut *conn)
+                        .await?;
+                sqlx::query("DELETE FROM scan_range_leases WHERE lease_id = ? AND lease_owner = ?")
+                    .bind(lease_id)
+                    .bind(agent_id)
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query(
+                    "DELETE FROM scan_ipv6_range_leases WHERE lease_id = ? AND lease_owner = ?",
+                )
+                .bind(lease_id)
+                .bind(agent_id)
+                .execute(&mut *conn)
+                .await?;
+
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(single_res.rows_affected() as i64 + range_count + ipv6_range_count)
+            }
+            .await;
+
+            match tx_res {
+                Ok(count) => return Ok(count),
                 Err(e) if is_sqlite_locked(&e) && attempt < 7 => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(1200);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(e);
+                }
             }
         }
         Ok(0)
     }
 
     pub async fn drop_all_pending_tasks(&self) -> Result<i64, sqlx::Error> {
-        let res = sqlx::query("DELETE FROM scan_tasks WHERE status IN ('pending','leased')")
+        let res_tasks = sqlx::query("DELETE FROM scan_tasks WHERE status IN ('pending','leased')")
             .execute(&self.master_pool)
             .await?;
-        Ok(res.rows_affected() as i64)
+        let res_range_leases = sqlx::query("DELETE FROM scan_range_leases")
+            .execute(&self.master_pool)
+            .await?;
+        let res_ipv6_range_leases = sqlx::query("DELETE FROM scan_ipv6_range_leases")
+            .execute(&self.master_pool)
+            .await?;
+        let res_ranges = sqlx::query("DELETE FROM scan_task_ranges")
+            .execute(&self.master_pool)
+            .await?;
+        let res_ipv6_ranges = sqlx::query("DELETE FROM scan_task_ipv6_ranges")
+            .execute(&self.master_pool)
+            .await?;
+        Ok(res_tasks.rows_affected() as i64
+            + res_range_leases.rows_affected() as i64
+            + res_ipv6_range_leases.rows_affected() as i64
+            + res_ranges.rows_affected() as i64
+            + res_ipv6_ranges.rows_affected() as i64)
     }
 
     pub async fn save_results(
         &self,
         req: &SubmitResultRequest,
-        org_lookup: &OrgLookup,
+        org_lookup: Option<&OrgLookup>,
         scanned_count: i64,
     ) -> Result<(), sqlx::Error> {
         let batch_pool = self.get_batch_pool(&req.batch_id).await?;
+        let write_chunk_size = db_write_chunk_size();
+        let save_result_org = save_result_org_enabled();
 
         if !req.results.is_empty() {
             // 先落服务级观测，再汇聚为主机级“代表服务”结果。
@@ -467,11 +1128,17 @@ impl Database {
                     res.port,
                     res.latency_ms,
                     res.alive_reason.clone(),
-                    org_lookup.lookup(&res.ip),
+                    if save_result_org {
+                        org_lookup
+                            .map(|lookup| lookup.lookup(&res.ip))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
                 ));
             }
 
-            for chunk in enriched_results.chunks(DB_WRITE_CHUNK_SIZE) {
+            for chunk in enriched_results.chunks(write_chunk_size) {
                 let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT OR IGNORE INTO service_observations \
                      (batch_id, agent_id, ip, port, latency_ms, alive_reason, org) ",
@@ -516,7 +1183,7 @@ impl Database {
                 })
                 .collect();
             let mut inserted_hosts = 0i64;
-            for chunk in host_rows.chunks(DB_WRITE_CHUNK_SIZE) {
+            for chunk in host_rows.chunks(write_chunk_size) {
                 let mut qb = QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT OR IGNORE INTO scan_results \
                      (batch_id, agent_id, ip, port, latency_ms, alive_reason, org) ",

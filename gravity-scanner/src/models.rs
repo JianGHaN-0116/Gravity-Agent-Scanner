@@ -112,6 +112,10 @@ pub struct Batch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_ports: Option<String>,
     #[serde(default)]
+    pub scan_icmp: bool,
+    #[serde(default)]
+    pub scan_parallel_probes: bool,
+    #[serde(default)]
     pub pending_tasks: i64,
     #[serde(default)]
     pub leased_tasks: i64,
@@ -133,6 +137,10 @@ pub struct TaskResponse {
     pub targets: Vec<String>,
     #[serde(default)]
     pub ports: Vec<u16>,
+    #[serde(default)]
+    pub use_icmp: bool,
+    #[serde(default)]
+    pub use_parallel_probes: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

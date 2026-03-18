@@ -8,7 +8,9 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures::TryStreamExt;
 use serde::Deserialize;
+use std::env;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
@@ -20,21 +22,115 @@ use crate::{
     web_assets::Assets,
 };
 
-const UPLOAD_ENQUEUE_CHUNK_SIZE: usize = 500;
+const DEFAULT_UPLOAD_ENQUEUE_CHUNK_SIZE: usize = 16_384;
+const MAX_UPLOAD_ENQUEUE_CHUNK_SIZE: usize = 65_536;
+const DEFAULT_INLINE_EXPAND_MAX_HOSTS: usize = 16_777_216;
+const MAX_INLINE_EXPAND_MAX_HOSTS: usize = 16_777_216;
+const DEFAULT_AGENT_LEASE_MAX_TARGETS: usize = 200_000;
+const MAX_AGENT_LEASE_MAX_TARGETS: usize = 200_000;
+const FULL_IPV4_EXCLUDED_RANGES: &[(u32, u32)] = &[
+    (0x0000_0000, 0x00FF_FFFF), // 0.0.0.0/8
+    (0x0A00_0000, 0x0AFF_FFFF), // 10.0.0.0/8
+    (0x7F00_0000, 0x7FFF_FFFF), // 127.0.0.0/8
+    (0xA9FE_0000, 0xA9FE_FFFF), // 169.254.0.0/16
+    (0xAC10_0000, 0xAC1F_FFFF), // 172.16.0.0/12
+    (0xC0A8_0000, 0xC0A8_FFFF), // 192.168.0.0/16
+];
+
+fn read_env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+fn parse_bool_param(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid {} flag: {}", name, raw)),
+    }
+}
+
+fn split_full_ipv4_scan_ranges(start: u32, end: u32) -> Option<Vec<(u32, u32)>> {
+    if start != 0 || end != u32::MAX {
+        return None;
+    }
+
+    let mut segments = Vec::with_capacity(FULL_IPV4_EXCLUDED_RANGES.len() + 1);
+    let mut cursor = start;
+    for &(skip_start, skip_end) in FULL_IPV4_EXCLUDED_RANGES {
+        if cursor < skip_start {
+            segments.push((cursor, skip_start - 1));
+        }
+        cursor = skip_end.saturating_add(1);
+    }
+    if cursor <= end {
+        segments.push((cursor, end));
+    }
+    Some(segments)
+}
 
 #[derive(Debug, Deserialize, Default)]
 struct UploadBatchParams {
     batch_name: Option<String>,
     ports: Option<String>,
+    icmp: Option<String>,
+    parallel_probes: Option<String>,
 }
 
-fn parse_upload_target_line(raw_line: &str) -> Option<String> {
+enum UploadTargetSpec {
+    Single(String),
+    Ipv4Range { start: u32, end: u32 },
+    Ipv6Range { start: String, end: String },
+}
+
+fn ipv4_to_u32(ip: Ipv4Addr) -> u32 {
+    u32::from(ip)
+}
+
+fn ipv4_range_host_count(start: u32, end: u32) -> i64 {
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    (end as i64).saturating_sub(start as i64).saturating_add(1)
+}
+
+fn ipv6_to_u128(ip: Ipv6Addr) -> u128 {
+    u128::from(ip)
+}
+
+fn ipv6_u128_to_hex(value: u128) -> String {
+    format!("{value:032x}")
+}
+
+fn ipv6_range_host_count(start: u128, end: u128) -> i64 {
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let diff = end.saturating_sub(start);
+    if diff >= i64::MAX as u128 {
+        i64::MAX
+    } else {
+        (diff as i64).saturating_add(1)
+    }
+}
+
+fn parse_upload_target_line(
+    raw_line: &str,
+    _inline_expand_max_hosts: usize,
+) -> Result<Option<UploadTargetSpec>, String> {
     let trimmed = raw_line
         .trim()
         .trim_start_matches('\u{feff}')
         .trim_matches(|ch| ch == '\r' || ch == '\n');
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
+        return Ok(None);
     }
 
     // Accept both plain "ip-per-line" text and single-column CSV with an optional "ip" header.
@@ -52,10 +148,238 @@ fn parse_upload_target_line(raw_line: &str) -> Option<String> {
     };
 
     if candidate.is_empty() || candidate.eq_ignore_ascii_case("ip") {
-        return None;
+        return Ok(None);
     }
 
-    Some(candidate)
+    if let Some((start_raw, end_raw)) = candidate.split_once('-') {
+        if let (Ok(start), Ok(end)) = (
+            start_raw.trim().parse::<Ipv4Addr>(),
+            end_raw.trim().parse::<Ipv4Addr>(),
+        ) {
+            let start_u32 = ipv4_to_u32(start);
+            let end_u32 = ipv4_to_u32(end);
+            let (start_u32, end_u32) = if start_u32 <= end_u32 {
+                (start_u32, end_u32)
+            } else {
+                (end_u32, start_u32)
+            };
+            return Ok(Some(UploadTargetSpec::Ipv4Range {
+                start: start_u32,
+                end: end_u32,
+            }));
+        }
+        if let (Ok(start), Ok(end)) = (
+            start_raw.trim().parse::<Ipv6Addr>(),
+            end_raw.trim().parse::<Ipv6Addr>(),
+        ) {
+            let start_u128 = ipv6_to_u128(start);
+            let end_u128 = ipv6_to_u128(end);
+            let (start_u128, end_u128) = if start_u128 <= end_u128 {
+                (start_u128, end_u128)
+            } else {
+                (end_u128, start_u128)
+            };
+            return Ok(Some(UploadTargetSpec::Ipv6Range {
+                start: ipv6_u128_to_hex(start_u128),
+                end: ipv6_u128_to_hex(end_u128),
+            }));
+        }
+        return Err(format!("invalid IP range: {}", candidate));
+    }
+
+    if let Some((addr_raw, prefix_raw)) = candidate.split_once('/') {
+        let prefix = prefix_raw
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| format!("invalid CIDR prefix: {}", candidate))?;
+        if let Ok(addr) = addr_raw.trim().parse::<Ipv4Addr>() {
+            if prefix > 32 {
+                return Err(format!("invalid IPv4 CIDR prefix: {}", candidate));
+            }
+            let base = ipv4_to_u32(addr);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix as u32)
+            };
+            let start = base & mask;
+            let end = start | !mask;
+            return Ok(Some(UploadTargetSpec::Ipv4Range { start, end }));
+        }
+        if let Ok(addr) = addr_raw.trim().parse::<Ipv6Addr>() {
+            if prefix > 128 {
+                return Err(format!("invalid IPv6 CIDR prefix: {}", candidate));
+            }
+            let base = ipv6_to_u128(addr);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix as u32)
+            };
+            let start = base & mask;
+            let end = start | !mask;
+            return Ok(Some(UploadTargetSpec::Ipv6Range {
+                start: ipv6_u128_to_hex(start),
+                end: ipv6_u128_to_hex(end),
+            }));
+        }
+        return Err(format!(
+            "only IPv4/IPv6 CIDR targets are supported here: {}",
+            candidate
+        ));
+    }
+
+    match candidate.parse::<IpAddr>() {
+        Ok(ip) => Ok(Some(UploadTargetSpec::Single(ip.to_string()))),
+        Err(_) => Err(format!("invalid target line: {}", candidate)),
+    }
+}
+
+async fn flush_upload_chunk(
+    state: &Arc<AppState>,
+    batch_id: &str,
+    priority: i64,
+    chunk: &mut Vec<String>,
+    queued_targets: &mut i64,
+    task_generated_count: &mut i64,
+) -> Result<(), String> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+
+    let inserted = enqueue_chunk(state, batch_id, priority, chunk).await?;
+    *queued_targets += inserted as i64;
+    *task_generated_count += 1;
+    if *task_generated_count % 10 == 0 {
+        println!(
+            "📦 Batch {}: Generated {} task chunks...",
+            batch_id, *task_generated_count
+        );
+    }
+    chunk.clear();
+    Ok(())
+}
+
+async fn queue_upload_target(
+    state: &Arc<AppState>,
+    batch_id: &str,
+    priority: i64,
+    chunk: &mut Vec<String>,
+    enqueue_chunk_size: usize,
+    ip_str: String,
+    total_count: &mut i64,
+    queued_targets: &mut i64,
+    task_generated_count: &mut i64,
+) -> Result<(), String> {
+    chunk.push(ip_str);
+    *total_count = total_count.saturating_add(1);
+    if chunk.len() >= enqueue_chunk_size {
+        flush_upload_chunk(
+            state,
+            batch_id,
+            priority,
+            chunk,
+            queued_targets,
+            task_generated_count,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn queue_upload_ipv4_range(
+    state: &Arc<AppState>,
+    batch_id: &str,
+    priority: i64,
+    chunk: &mut Vec<String>,
+    start: u32,
+    end: u32,
+    total_count: &mut i64,
+    queued_targets: &mut i64,
+    task_generated_count: &mut i64,
+) -> Result<(), String> {
+    flush_upload_chunk(
+        state,
+        batch_id,
+        priority,
+        chunk,
+        queued_targets,
+        task_generated_count,
+    )
+    .await?;
+
+    let segments = split_full_ipv4_scan_ranges(start, end).unwrap_or_else(|| vec![(start, end)]);
+    if segments.len() > 1 {
+        println!(
+            "🌐 Batch {}: Full IPv4 scan detected, excluding {} reserved/private ranges.",
+            batch_id,
+            FULL_IPV4_EXCLUDED_RANGES.len()
+        );
+    }
+
+    for (seg_start, seg_end) in segments {
+        *total_count = total_count.saturating_add(ipv4_range_host_count(seg_start, seg_end));
+        let inserted = state
+            .db
+            .enqueue_ipv4_range(batch_id, priority, seg_start, seg_end)
+            .await
+            .map_err(|e| format!("enqueue_ipv4_range failed: {}", e))?;
+        *queued_targets += inserted;
+        if inserted > 0 {
+            *task_generated_count += 1;
+            if *task_generated_count % 10 == 0 {
+                println!(
+                    "📦 Batch {}: Generated {} task chunks...",
+                    batch_id, *task_generated_count
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn queue_upload_ipv6_range(
+    state: &Arc<AppState>,
+    batch_id: &str,
+    priority: i64,
+    chunk: &mut Vec<String>,
+    start: &str,
+    end: &str,
+    total_count: &mut i64,
+    queued_targets: &mut i64,
+    task_generated_count: &mut i64,
+) -> Result<(), String> {
+    flush_upload_chunk(
+        state,
+        batch_id,
+        priority,
+        chunk,
+        queued_targets,
+        task_generated_count,
+    )
+    .await?;
+
+    let start_u128 = u128::from_str_radix(start, 16)
+        .map_err(|_| format!("invalid IPv6 range start: {}", start))?;
+    let end_u128 =
+        u128::from_str_radix(end, 16).map_err(|_| format!("invalid IPv6 range end: {}", end))?;
+    *total_count = total_count.saturating_add(ipv6_range_host_count(start_u128, end_u128));
+    let inserted = state
+        .db
+        .enqueue_ipv6_range(batch_id, priority, start, end)
+        .await
+        .map_err(|e| format!("enqueue_ipv6_range failed: {}", e))?;
+    *queued_targets = queued_targets.saturating_add(inserted);
+    if inserted > 0 {
+        *task_generated_count += 1;
+        if *task_generated_count % 10 == 0 {
+            println!(
+                "📦 Batch {}: Generated {} task chunks...",
+                batch_id, *task_generated_count
+            );
+        }
+    }
+    Ok(())
 }
 
 /// 从 Authorization: Basic <base64> 头中提取用户名和密码
@@ -175,7 +499,13 @@ async fn pull_task(
 ) -> Json<TaskResponse> {
     let agent_id = q.agent_id.unwrap_or_else(|| "unknown-agent".to_string());
     let wait_ms = q.wait_ms.unwrap_or(20_000).min(60_000);
-    let max_targets = q.max_targets.unwrap_or(2_000).clamp(1, 10_000);
+    let lease_cap = read_env_usize(
+        "GRAVITY_AGENT_LEASE_MAX_TARGETS",
+        DEFAULT_AGENT_LEASE_MAX_TARGETS,
+        1,
+        MAX_AGENT_LEASE_MAX_TARGETS,
+    );
+    let max_targets = q.max_targets.unwrap_or(lease_cap).clamp(1, lease_cap);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     const LEASE_SECONDS: i64 = 600;
 
@@ -191,6 +521,8 @@ async fn pull_task(
                     batch_id: Some(bundle.batch_id),
                     targets: bundle.targets,
                     ports: bundle.ports,
+                    use_icmp: bundle.use_icmp,
+                    use_parallel_probes: bundle.use_parallel_probes,
                 });
             }
             Ok(None) => {}
@@ -207,6 +539,8 @@ async fn pull_task(
                 batch_id: None,
                 targets: vec![],
                 ports: vec![],
+                use_icmp: false,
+                use_parallel_probes: false,
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -344,6 +678,60 @@ async fn upload_batch(
         None => Vec::new(),
     };
     let scan_ports = scan_ports_to_csv(&custom_ports);
+    let scan_icmp = match params
+        .icmp
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => match parse_bool_param("icmp", raw) {
+            Ok(value) => value,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response()
+            }
+        },
+        None => custom_ports.is_empty(),
+    };
+    let scan_parallel_probes = match params
+        .parallel_probes
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => match parse_bool_param("parallel_probes", raw) {
+            Ok(value) => value,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response()
+            }
+        },
+        None => !scan_icmp || !custom_ports.is_empty(),
+    };
+    if !scan_icmp && !scan_parallel_probes {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "icmp 和 parallel_probes 不能同时关闭，否则没有任何探测会被发送"
+            })),
+        )
+            .into_response();
+    }
+    if !scan_parallel_probes && !custom_ports.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "parallel_probes=off 时不能指定 ports，因为 TCP/UDP 探测已被关闭"
+            })),
+        )
+            .into_response();
+    }
     let batch_id = Uuid::new_v4().to_string();
     let batch_name = params
         .batch_name
@@ -364,6 +752,8 @@ async fn upload_batch(
         submitted_by: submitted_by.clone(),
         priority,
         scan_ports: scan_ports.clone(),
+        scan_icmp,
+        scan_parallel_probes,
         pending_tasks: 0,
         leased_tasks: 0,
     };
@@ -372,13 +762,15 @@ async fn upload_batch(
     }
 
     println!(
-        "📤 [Upload] {} ({}) 提交任务 batch={} priority={} name={} ports={}",
+        "📤 [Upload] {} ({}) 提交任务 batch={} priority={} name={} ports={} icmp={} parallel_probes={}",
         submitted_by,
         role.label(),
         &batch_id[..8],
         priority,
         batch_name,
-        scan_ports.as_deref().unwrap_or("default")
+        scan_ports.as_deref().unwrap_or("default"),
+        scan_icmp,
+        scan_parallel_probes
     );
 
     println!("🔄 Start processing batch: {}", batch_id);
@@ -388,6 +780,18 @@ async fn upload_batch(
     let mut task_generated_count = 0;
     let mut limit_exceeded = false;
     let mut enqueue_error: Option<String> = None;
+    let enqueue_chunk_size = read_env_usize(
+        "GRAVITY_UPLOAD_ENQUEUE_CHUNK_SIZE",
+        DEFAULT_UPLOAD_ENQUEUE_CHUNK_SIZE,
+        64,
+        MAX_UPLOAD_ENQUEUE_CHUNK_SIZE,
+    );
+    let inline_expand_max_hosts = read_env_usize(
+        "GRAVITY_INLINE_EXPAND_MAX_HOSTS",
+        DEFAULT_INLINE_EXPAND_MAX_HOSTS,
+        1,
+        MAX_INLINE_EXPAND_MAX_HOSTS,
+    );
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let body_with_io_error =
@@ -413,27 +817,65 @@ async fn upload_batch(
                         limit_exceeded = true;
                         break;
                     }
-                    if let Some(ip_str) = parse_upload_target_line(&line) {
-                        chunk.push(ip_str);
-                        total_count += 1;
-                        if chunk.len() >= UPLOAD_ENQUEUE_CHUNK_SIZE {
-                            match enqueue_chunk(&state, &batch_id, priority, &chunk).await {
-                                Ok(inserted) => {
-                                    queued_targets += inserted as i64;
-                                    task_generated_count += 1;
-                                }
-                                Err(e) => {
-                                    enqueue_error = Some(e);
-                                    break;
-                                }
+                    match parse_upload_target_line(&line, inline_expand_max_hosts) {
+                        Ok(Some(UploadTargetSpec::Single(ip_str))) => {
+                            if let Err(e) = queue_upload_target(
+                                &state,
+                                &batch_id,
+                                priority,
+                                &mut chunk,
+                                enqueue_chunk_size,
+                                ip_str,
+                                &mut total_count,
+                                &mut queued_targets,
+                                &mut task_generated_count,
+                            )
+                            .await
+                            {
+                                enqueue_error = Some(e);
+                                break;
                             }
-                            chunk = Vec::new();
-                            if task_generated_count % 10 == 0 {
-                                println!(
-                                    "📦 Batch {}: Generated {} task chunks...",
-                                    batch_id, task_generated_count
-                                );
+                        }
+                        Ok(Some(UploadTargetSpec::Ipv4Range { start, end })) => {
+                            if let Err(e) = queue_upload_ipv4_range(
+                                &state,
+                                &batch_id,
+                                priority,
+                                &mut chunk,
+                                start,
+                                end,
+                                &mut total_count,
+                                &mut queued_targets,
+                                &mut task_generated_count,
+                            )
+                            .await
+                            {
+                                enqueue_error = Some(e);
+                                break;
                             }
+                        }
+                        Ok(Some(UploadTargetSpec::Ipv6Range { start, end })) => {
+                            if let Err(e) = queue_upload_ipv6_range(
+                                &state,
+                                &batch_id,
+                                priority,
+                                &mut chunk,
+                                &start,
+                                &end,
+                                &mut total_count,
+                                &mut queued_targets,
+                                &mut task_generated_count,
+                            )
+                            .await
+                            {
+                                enqueue_error = Some(e);
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            enqueue_error = Some(e);
+                            break;
                         }
                     }
                 }
@@ -454,14 +896,17 @@ async fn upload_batch(
                 batch_id,
                 chunk.len()
             );
-            match enqueue_chunk(&state, &batch_id, priority, &chunk).await {
-                Ok(inserted) => {
-                    queued_targets += inserted as i64;
-                    task_generated_count += 1;
-                }
-                Err(e) => {
-                    enqueue_error = Some(e);
-                }
+            if let Err(e) = flush_upload_chunk(
+                &state,
+                &batch_id,
+                priority,
+                &mut chunk,
+                &mut queued_targets,
+                &mut task_generated_count,
+            )
+            .await
+            {
+                enqueue_error = Some(e);
             }
         }
 
@@ -501,6 +946,8 @@ async fn upload_batch(
         "submitted_by": submitted_by,
         "priority": priority,
         "scan_ports": custom_ports,
+        "scan_icmp": scan_icmp,
+        "scan_parallel_probes": scan_parallel_probes,
         "total_ips": total_count,
         "targets_queued": queued_targets,
         "tasks_queued": task_generated_count,

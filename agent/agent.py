@@ -130,7 +130,7 @@ def _get_all_batches() -> list[dict]:
         return []
     with conn:
         rows = conn.execute(
-            "SELECT id, name, status, total_targets, scanned_targets, alive_targets, created_at, scan_ports "
+            "SELECT id, name, status, total_targets, scanned_targets, alive_targets, created_at, scan_ports, scan_icmp, scan_parallel_probes "
             "FROM batches ORDER BY created_at DESC"
         ).fetchall()
     return [dict(r) for r in rows]
@@ -409,6 +409,34 @@ def _parse_scanner_ports_spec(spec: str) -> tuple[list[int], str | None]:
     return ports, None
 
 
+def _parse_toggle_mode(name: str, mode: str | None) -> tuple[bool | None, str | None]:
+    raw = (mode or "").strip().lower()
+    if not raw or raw == "auto":
+        return None, None
+    if raw in {"1", "true", "on", "yes", "enable", "enabled"}:
+        return True, None
+    if raw in {"0", "false", "off", "no", "disable", "disabled"}:
+        return False, None
+    return None, f"{name} 仅支持 auto / on / off。"
+
+
+def _parse_icmp_mode(mode: str | None) -> tuple[bool | None, str | None]:
+    return _parse_toggle_mode("icmp", mode)
+
+
+def _parse_parallel_probes_mode(mode: str | None) -> tuple[bool | None, str | None]:
+    return _parse_toggle_mode("parallel_probes", mode)
+
+
+def _limit_seed_inputs(seeds: list[str], seed_limit: int) -> tuple[list[str], int]:
+    deduped = list(dict.fromkeys(seeds))
+    if seed_limit < 0:
+        raise ValueError("seed_limit 必须 >= 0；0 表示不限制。")
+    if seed_limit == 0:
+        return deduped, len(deduped)
+    return deduped[:seed_limit], len(deduped)
+
+
 def _scanner_api_get(path: str, use_auth: bool = False, timeout: float = SCANNER_TIMEOUT):
     try:
         auth = _scanner_auth() if use_auth else None
@@ -449,15 +477,21 @@ def _submit_batch_file_httpx(
     batch_name: str | None = None,
     auth: tuple[str, str] | None = None,
     ports: list[int] | None = None,
+    icmp: bool | None = None,
+    parallel_probes: bool | None = None,
 ) -> tuple[str | None, str | None]:
     user, password = auth or _scanner_auth()
     params: dict[str, str] | None = None
-    if batch_name or ports:
+    if batch_name or ports or icmp is not None or parallel_probes is not None:
         params = {}
         if batch_name:
             params["batch_name"] = batch_name
         if ports:
             params["ports"] = ",".join(str(port) for port in ports)
+        if icmp is not None:
+            params["icmp"] = "true" if icmp else "false"
+        if parallel_probes is not None:
+            params["parallel_probes"] = "true" if parallel_probes else "false"
     try:
         with open(file_path, "rb") as f, httpx.Client(
             timeout=httpx.Timeout(60.0, connect=5.0),
@@ -498,6 +532,8 @@ def _submit_batch_file_curl(
     batch_name: str | None = None,
     auth: tuple[str, str] | None = None,
     ports: list[int] | None = None,
+    icmp: bool | None = None,
+    parallel_probes: bool | None = None,
 ) -> tuple[str | None, str | None]:
     user, password = auth or _scanner_auth()
     upload_url = f"{SCANNER_API}/api/batch"
@@ -506,6 +542,10 @@ def _submit_batch_file_curl(
         query_parts.append(f"batch_name={quote(batch_name, safe='')}")
     if ports:
         query_parts.append(f"ports={quote(','.join(str(port) for port in ports), safe='')}")
+    if icmp is not None:
+        query_parts.append(f"icmp={'true' if icmp else 'false'}")
+    if parallel_probes is not None:
+        query_parts.append(f"parallel_probes={'true' if parallel_probes else 'false'}")
     if query_parts:
         upload_url = f"{upload_url}?{'&'.join(query_parts)}"
     cmd = [
@@ -556,6 +596,8 @@ def _submit_batch_file(
     batch_name: str | None = None,
     auth: tuple[str, str] | None = None,
     ports: list[int] | None = None,
+    icmp: bool | None = None,
+    parallel_probes: bool | None = None,
 ) -> tuple[str | None, str | None]:
     """
     通过 HTTP multipart 提交批次文件到 gravity-scanner。
@@ -571,6 +613,8 @@ def _submit_batch_file(
         batch_name=batch_name,
         auth=auth,
         ports=ports,
+        icmp=icmp,
+        parallel_probes=parallel_probes,
     )
     if batch_id:
         return batch_id, None
@@ -580,6 +624,8 @@ def _submit_batch_file(
         batch_name=batch_name,
         auth=auth,
         ports=ports,
+        icmp=icmp,
+        parallel_probes=parallel_probes,
     )
     if curl_batch_id:
         return curl_batch_id, None
@@ -736,6 +782,64 @@ def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[lis
             f"按步长 {step:,} 采样 {budget:,} 个目标"
         )
     return targets, desc
+
+
+def _normalize_scan_submission_lines(
+    lines: list[str],
+    notes: list[str],
+) -> list[str]:
+    """保留 IP / CIDR / IPv4 range 原样提交给 scanner，避免本地展开大网段。"""
+    result: list[str] = []
+    seen: set[str] = set()
+    invalid_examples: list[str] = []
+    invalid_count = 0
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+
+        normalized: str | None = None
+        if "/" in line:
+            try:
+                normalized = str(ipaddress.ip_network(line, strict=False))
+            except ValueError:
+                normalized = None
+        elif "-" in line:
+            start_raw, end_raw = [part.strip() for part in line.split("-", 1)]
+            start_ip = _canonical_ip(start_raw)
+            end_ip = _canonical_ip(end_raw)
+            if (
+                start_ip
+                and end_ip
+                and ((("." in start_ip and "." in end_ip) or (":" in start_ip and ":" in end_ip)))
+            ):
+                start_addr = ipaddress.ip_address(start_ip)
+                end_addr = ipaddress.ip_address(end_ip)
+                if int(start_addr) <= int(end_addr):
+                    normalized = f"{start_ip}-{end_ip}"
+        else:
+            normalized = _canonical_ip(line)
+
+        if not normalized:
+            invalid_count += 1
+            if len(invalid_examples) < 5:
+                invalid_examples.append(line)
+            continue
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(normalized)
+
+    cidr_or_range_count = sum(1 for line in result if "/" in line or "-" in line)
+    if cidr_or_range_count:
+        notes.append(
+            f"保留 {cidr_or_range_count} 条 CIDR/range 原样提交，交由 gravity-scanner 流式扩展扫描"
+        )
+    if invalid_count:
+        sample = f"，示例: {', '.join(invalid_examples)}" if invalid_examples else ""
+        notes.append(f"跳过 {invalid_count} 条无效地址{sample}")
+    return result
 
 
 def _match_org_name(org_name: str, orgs: dict) -> tuple[str | None, str | None]:
@@ -1057,7 +1161,7 @@ def query_org_alive_ips(
 @tool
 def mine_org_patterns_6graph(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
-    seed_limit: Annotated[int, "最多用于 6Graph 挖掘的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 6Graph 挖掘的种子地址数，默认 0（不限制）"] = 0,
     iterations: Annotated[int, "6Graph 离群迭代次数，默认 3"] = 3,
     threshold: Annotated[int, "6Graph 距离阈值，默认 12"] = 12,
     max_patterns: Annotated[int, "最多返回多少个模式，默认 50"] = 50,
@@ -1066,8 +1170,8 @@ def mine_org_patterns_6graph(
     """
     使用 6Graph 对组织历史存活地址进行模式挖掘，输出高密度地址模式（* 表示自由半字节）。
     """
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if iterations < 0:
         return "iterations 必须 >= 0。"
     if threshold < 0:
@@ -1086,10 +1190,7 @@ def mine_org_patterns_6graph(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 6Graph 挖掘。"
 
-    total_seed = len(seeds)
-    seeds = list(dict.fromkeys(seeds))
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         patterns = SixGraphMiner().mine_patterns(
@@ -1151,15 +1252,15 @@ def mine_org_patterns_6graph(
 @tool
 def mine_org_patterns_6forest(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
-    seed_limit: Annotated[int, "最多用于 6Forest 挖掘的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 6Forest 挖掘的种子地址数，默认 0（不限制）"] = 0,
     max_patterns: Annotated[int, "最多返回多少个模式，默认 50"] = 50,
     save_file: Annotated[bool, "是否将完整模式结果保存到文件"] = True,
 ) -> str:
     """
     使用 6Forest 对组织历史存活地址进行模式挖掘，输出高密度地址模式（* 表示自由半字节）。
     """
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if max_patterns <= 0:
         return "max_patterns 必须 > 0。"
 
@@ -1174,10 +1275,7 @@ def mine_org_patterns_6forest(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 6Forest 挖掘。"
 
-    total_seed = len(seeds)
-    seeds = list(dict.fromkeys(seeds))
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         patterns = SixForestMiner().mine_patterns(
@@ -1237,15 +1335,15 @@ def mine_org_patterns_6forest(
 @tool
 def mine_org_patterns_entropy_ip(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
-    seed_limit: Annotated[int, "最多用于 Entropy/IP 挖掘的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 Entropy/IP 挖掘的种子地址数，默认 0（不限制）"] = 0,
     max_patterns: Annotated[int, "最多返回多少个模式，默认 50"] = 50,
     save_file: Annotated[bool, "是否将完整模式结果保存到文件"] = True,
 ) -> str:
     """
     使用 Entropy/IP 对组织历史存活地址进行模式挖掘，输出分段规则（常量/范围及覆盖率）。
     """
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if max_patterns <= 0:
         return "max_patterns 必须 > 0。"
 
@@ -1260,16 +1358,13 @@ def mine_org_patterns_entropy_ip(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 Entropy/IP 挖掘。"
 
-    total_seed = len(seeds)
-    seeds = list(dict.fromkeys(seeds))
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         mined = EntropyIPMiner().mine_patterns(
             seeds,
             max_patterns=max_patterns,
-            sample_limit=seed_limit,
+            sample_limit=None if seed_limit == 0 else seed_limit,
         )
     except EntropyIPError as exc:
         return f"Entropy/IP 挖掘失败: {exc}"
@@ -1364,7 +1459,7 @@ def mine_org_patterns_entropy_ip(
 def predict_org_candidates_6graph(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
     budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
-    seed_limit: Annotated[int, "最多用于 6Graph 建模的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 6Graph 建模的种子地址数，默认 0（不限制）"] = 0,
     iterations: Annotated[int, "6Graph 离群迭代次数，默认 3"] = 3,
     threshold: Annotated[int, "6Graph 距离阈值，默认 12"] = 12,
     max_patterns: Annotated[int, "最多提取多少模式用于生成，默认 300"] = 300,
@@ -1375,8 +1470,8 @@ def predict_org_candidates_6graph(
     """
     if budget <= 0:
         return "budget 必须 > 0。"
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if iterations < 0:
         return "iterations 必须 >= 0。"
     if threshold < 0:
@@ -1395,10 +1490,7 @@ def predict_org_candidates_6graph(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 6Graph 候选生成。"
 
-    seeds = list(dict.fromkeys(seeds))
-    total_seed = len(seeds)
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         patterns = SixGraphMiner().mine_patterns(
@@ -1465,7 +1557,7 @@ def predict_org_candidates_6graph(
 def predict_org_candidates_6forest(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
     budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
-    seed_limit: Annotated[int, "最多用于 6Forest 建模的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 6Forest 建模的种子地址数，默认 0（不限制）"] = 0,
     max_patterns: Annotated[int, "最多提取多少模式用于生成，默认 300"] = 300,
     save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
 ) -> str:
@@ -1474,8 +1566,8 @@ def predict_org_candidates_6forest(
     """
     if budget <= 0:
         return "budget 必须 > 0。"
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if max_patterns <= 0:
         return "max_patterns 必须 > 0。"
 
@@ -1490,10 +1582,7 @@ def predict_org_candidates_6forest(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 6Forest 候选生成。"
 
-    seeds = list(dict.fromkeys(seeds))
-    total_seed = len(seeds)
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         patterns = SixForestMiner().mine_patterns(
@@ -1558,7 +1647,7 @@ def predict_org_candidates_6forest(
 def predict_org_candidates_entropy_ip(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
     budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
-    seed_limit: Annotated[int, "最多用于 Entropy/IP 建模的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 Entropy/IP 建模的种子地址数，默认 0（不限制）"] = 0,
     max_rules_per_segment: Annotated[int, "每个分段用于采样的规则上限，默认 8"] = 8,
     save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
 ) -> str:
@@ -1567,8 +1656,8 @@ def predict_org_candidates_entropy_ip(
     """
     if budget <= 0:
         return "budget 必须 > 0。"
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if max_rules_per_segment <= 0:
         return "max_rules_per_segment 必须 > 0。"
 
@@ -1583,16 +1672,13 @@ def predict_org_candidates_entropy_ip(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 Entropy/IP 候选生成。"
 
-    seeds = list(dict.fromkeys(seeds))
-    total_seed = len(seeds)
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         mined = EntropyIPMiner().mine_patterns(
             seeds,
             max_patterns=100000,
-            sample_limit=seed_limit,
+            sample_limit=None if seed_limit == 0 else seed_limit,
         )
     except EntropyIPError as exc:
         return f"Entropy/IP 候选生成失败: {exc}"
@@ -1655,7 +1741,7 @@ def predict_org_candidates_entropy_ip(
 def predict_org_candidates_6sense(
     org_name: Annotated[str, "组织名称，支持模糊匹配，如 UJN、Google"],
     budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
-    seed_limit: Annotated[int, "最多用于 6Sense 的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于 6Sense 的种子地址数，默认 0（不限制）"] = 0,
     ppi: Annotated[int, "6Sense 每轮深度生成量，默认 100000"] = 100000,
     per_iteration: Annotated[int, "6Sense 每次送入扫描器的生成块大小，默认 10000"] = 10000,
     gradient_threshold: Annotated[float, "6Sense allocation_gradient_threshold，默认 0.005"] = 0.005,
@@ -1668,8 +1754,8 @@ def predict_org_candidates_6sense(
     """
     if budget <= 0:
         return "budget 必须 > 0。"
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
     if ppi <= 0:
         return "ppi 必须 > 0。"
     if per_iteration <= 0:
@@ -1694,10 +1780,7 @@ def predict_org_candidates_6sense(
     if not seeds:
         return f"组织 {matched} 暂无可用种子地址，无法执行 6Sense 候选生成。"
 
-    seeds = list(dict.fromkeys(seeds))
-    total_seed = len(seeds)
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     try:
         result = SixSenseMiner().run_generation(
@@ -1766,7 +1849,7 @@ def predict_candidates_from_file(
     file_path: Annotated[str, "种子地址文件绝对路径（每行一个 IPv6）"],
     algorithm: Annotated[str, "算法: 6graph / 6forest / entropy_ip / 6sense"] = "entropy_ip",
     budget: Annotated[int, "希望生成的候选地址数量，默认 5000"] = 5000,
-    seed_limit: Annotated[int, "最多用于建模的种子地址数，默认 50000"] = 50000,
+    seed_limit: Annotated[int, "最多用于建模的种子地址数，默认 0（不限制）"] = 0,
     prefix_filter: Annotated[str, "可选：仅保留该 CIDR 前缀内地址，如 2001:da8:7005::/48"] = "",
     save_file: Annotated[bool, "是否将完整候选地址保存到文件"] = True,
 ) -> str:
@@ -1775,8 +1858,8 @@ def predict_candidates_from_file(
     """
     if budget <= 0:
         return "budget 必须 > 0。"
-    if seed_limit <= 1:
-        return "seed_limit 必须 > 1。"
+    if seed_limit < 0:
+        return "seed_limit 必须 >= 0；0 表示不限制。"
 
     algo = algorithm.strip().lower().replace("-", "_")
     if algo not in {"6graph", "6forest", "entropy_ip", "6sense"}:
@@ -1785,9 +1868,7 @@ def predict_candidates_from_file(
     seeds = _read_ipv6_lines_from_file(file_path)
     if len(seeds) < 2:
         return f"文件可用种子地址不足（{len(seeds)} 条），至少需要 2 条。"
-    total_seed = len(seeds)
-    if len(seeds) > seed_limit:
-        seeds = seeds[:seed_limit]
+    seeds, total_seed = _limit_seed_inputs(seeds, seed_limit)
 
     prefixes: list[str] = []
     if prefix_filter.strip():
@@ -1841,7 +1922,9 @@ def predict_candidates_from_file(
             algo_name = "6Sense"
         else:
             mined = EntropyIPMiner().mine_patterns(
-                seeds, max_patterns=100000, sample_limit=seed_limit
+                seeds,
+                max_patterns=100000,
+                sample_limit=None if seed_limit == 0 else seed_limit,
             )
             rules = mined.get("rules_all", [])
             candidates = _generate_candidates_from_entropy_rules(
@@ -1906,17 +1989,20 @@ def predict_candidates_from_file(
 def submit_scan(
     target_list: Annotated[
         str,
-        "IP 地址列表（IPv4/IPv6，每行一个，支持混入 CIDR 网段如 2001:da8::/32 或 1.1.1.0/24），或传入 '文件:<绝对路径>'"
+        "IP 地址列表（IPv4/IPv6，每行一个，支持混入 CIDR 网段或 start-end 范围），或传入 '文件:<绝对路径>'"
     ],
-    cidr_budget: Annotated[int, "遇到 CIDR 行时每个网段最多展开多少个地址，默认 65536"] = 65536,
+    cidr_budget: Annotated[int, "兼容保留参数；当前 CIDR/range 将原样提交给 scanner 流式扫描，不再做本地采样限制"] = 0,
     ports: Annotated[str, "可选：要扫描的 TCP 端口列表，支持 80,443,8080-8082 这种格式；指定后只探测这些 TCP 端口，留空则使用默认端口策略"] = "",
+    icmp: Annotated[str, "ICMP 探测策略：auto / on / off，默认 auto"] = "auto",
+    parallel_probes: Annotated[str, "并行端口探测策略：auto / on / off，默认 auto；on 时允许 ICMP 与 TCP/UDP 并行"] = "auto",
 ) -> str:
     """
     将 IPv4/IPv6 地址列表提交给 gravity-scanner Master 进行扫描。
     支持三种输入格式（可混合）：
       1. 逐行 IP 地址
-      2. CIDR 网段（如 2001:da8:7005::/48 或 192.0.2.0/24），会自动展开为目标地址
-      3. '文件:<绝对路径>' 使用已有文件（文件中同样支持混合格式）
+      2. CIDR 网段（如 2001:da8:7005::/48 或 192.0.2.0/24）
+      3. IP 起止范围（如 10.0.0.1-10.0.255.254 或 2001:db8::1-2001:db8::ffff）
+      4. '文件:<绝对路径>' 使用已有文件（文件中同样支持混合格式）
     返回 batch_id 以供后续调用 get_batch_status / get_alive_ips。
     """
     if _scanner_api_get("/api/stats") is None:
@@ -1924,37 +2010,50 @@ def submit_scan(
     scan_ports, port_err = _parse_scanner_ports_spec(ports)
     if port_err:
         return port_err
+    use_icmp, icmp_err = _parse_icmp_mode(icmp)
+    if icmp_err:
+        return icmp_err
+    use_parallel_probes, parallel_err = _parse_parallel_probes_mode(parallel_probes)
+    if parallel_err:
+        return parallel_err
+    if cidr_budget < 0:
+        return "cidr_budget 必须 >= 0。"
 
     use_tmp = False
-    expand_notes: list[str] = []
+    submit_notes: list[str] = []
 
     if target_list.startswith("文件:"):
         file_path = target_list[3:].strip()
         if not Path(file_path).is_file():
             return f"文件不存在: {file_path}"
         raw_lines = Path(file_path).read_text(encoding="utf-8", errors="ignore").splitlines()
-        final_ips = _resolve_mixed_lines(raw_lines, cidr_budget, expand_notes)
-        if not final_ips:
+        final_targets = _normalize_scan_submission_lines(raw_lines, submit_notes)
+        if not final_targets:
             return "解析后无有效目标地址，请检查输入格式。"
-        normalized_raw = _normalize_ip_list(raw_lines)
-        if final_ips != normalized_raw:
-            tmp_path = _make_temp_submission_file("submit_scan", final_ips)
+        normalized_raw = [line.strip() for line in raw_lines if line.strip()]
+        if final_targets != normalized_raw:
+            tmp_path = _make_temp_submission_file("submit_scan", final_targets)
             file_path = str(tmp_path)
             use_tmp = True
-        count = len(final_ips)
+        count = len(final_targets)
     else:
         raw_lines = [l.strip() for l in target_list.splitlines() if l.strip()]
         if not raw_lines:
             return "未提供任何 IP 地址或网段。"
-        final_ips = _resolve_mixed_lines(raw_lines, cidr_budget, expand_notes)
-        if not final_ips:
+        final_targets = _normalize_scan_submission_lines(raw_lines, submit_notes)
+        if not final_targets:
             return "解析后无有效目标地址，请检查输入格式。"
-        tmp_path = _make_temp_submission_file("submit_scan", final_ips)
+        tmp_path = _make_temp_submission_file("submit_scan", final_targets)
         file_path = str(tmp_path)
-        count = len(final_ips)
+        count = len(final_targets)
         use_tmp = True
 
-    batch_id, submit_error = _submit_batch_file(file_path, ports=scan_ports)
+    batch_id, submit_error = _submit_batch_file(
+        file_path,
+        ports=scan_ports,
+        icmp=use_icmp,
+        parallel_probes=use_parallel_probes,
+    )
 
     if use_tmp:
         try:
@@ -1965,12 +2064,14 @@ def submit_scan(
     if not batch_id:
         return f"提交失败：{submit_error or '请检查 Scanner 日志。'}"
 
-    notes_str = ("\n" + "\n".join(f"  • {n}" for n in expand_notes)) if expand_notes else ""
+    notes_str = ("\n" + "\n".join(f"  • {n}" for n in submit_notes)) if submit_notes else ""
     return (
         f"批次已创建！\n"
         f"batch_id  : {batch_id}\n"
-        f"提交地址数: {count:,}\n"
+        f"提交条目数: {count:,}\n"
         f"扫描端口: {', '.join(str(port) for port in scan_ports) if scan_ports else '默认端口策略'}\n"
+        f"ICMP 探测: {'启用' if use_icmp is True else '关闭' if use_icmp is False else '自动'}\n"
+        f"并行端口探测: {'启用' if use_parallel_probes is True else '关闭' if use_parallel_probes is False else '自动'}\n"
         f"{notes_str}\n"
         f"可调用 get_batch_status(batch_id) 轮询进度。"
     )
@@ -1981,36 +2082,8 @@ def _resolve_mixed_lines(
     budget: int,
     notes: list[str],
 ) -> list[str]:
-    """将混合了裸 IP 和 CIDR 的行列表解析为纯 IP 列表。"""
-    result: list[str] = []
-    seen: set[str] = set()
-    invalid_examples: list[str] = []
-    invalid_count = 0
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        if '/' in line:
-            ips, desc = _expand_prefix_to_targets(line, budget)
-            notes.append(desc)
-            for ip in ips:
-                if ip not in seen:
-                    seen.add(ip)
-                    result.append(ip)
-        else:
-            ip = _canonical_ip(line)
-            if not ip:
-                invalid_count += 1
-                if len(invalid_examples) < 5:
-                    invalid_examples.append(line)
-                continue
-            if ip not in seen:
-                seen.add(ip)
-                result.append(ip)
-    if invalid_count:
-        sample = f"，示例: {', '.join(invalid_examples)}" if invalid_examples else ""
-        notes.append(f"跳过 {invalid_count} 条无效地址{sample}")
-    return result
+    del budget
+    return _normalize_scan_submission_lines(lines, notes)
 
 
 def _read_ip_lines_from_file(file_path: str) -> list[str]:
@@ -2465,14 +2538,16 @@ def submit_scan_prefix(
     ],
     budget: Annotated[
         int,
-        "每个前缀最多展开多少个目标地址（默认 65536；小网段自动全量展开）"
-    ] = 65536,
+        "兼容保留参数；当前 CIDR 将原样提交给 scanner 流式扫描，不再做本地采样限制"
+    ] = 0,
     ports: Annotated[str, "可选：要扫描的 TCP 端口列表，支持 80,443,8080-8082；指定后只探测这些 TCP 端口，留空则使用默认端口策略"] = "",
+    icmp: Annotated[str, "ICMP 探测策略：auto / on / off，默认 auto"] = "auto",
+    parallel_probes: Annotated[str, "并行端口探测策略：auto / on / off，默认 auto；on 时允许 ICMP 与 TCP/UDP 并行"] = "auto",
 ) -> str:
     """
     将一个或多个 IPv4/IPv6 CIDR 网段展开为目标地址并提交给 gravity-scanner 扫描。
     适合直接扫描某个组织的地址段，如 submit_scan_prefix('2001:da8:7005::/48')。
-    小网段全量枚举；大网段按均匀步长采样 budget 个地址。
+    当前直接提交 CIDR 给 gravity-scanner，由 scanner 在服务端流式推进网段扫描。
     返回 batch_id 以供后续查询进度。
     """
     if _scanner_api_get("/api/stats") is None:
@@ -2480,30 +2555,48 @@ def submit_scan_prefix(
     scan_ports, port_err = _parse_scanner_ports_spec(ports)
     if port_err:
         return port_err
+    use_icmp, icmp_err = _parse_icmp_mode(icmp)
+    if icmp_err:
+        return icmp_err
+    use_parallel_probes, parallel_err = _parse_parallel_probes_mode(parallel_probes)
+    if parallel_err:
+        return parallel_err
+    if budget < 0:
+        return "budget 必须 >= 0。"
 
     prefix_list = [l.strip() for l in prefixes.splitlines() if l.strip()]
     if not prefix_list:
         return "未提供任何前缀。"
 
-    all_ips: list[str] = []
+    all_prefixes: list[str] = []
     notes: list[str] = []
     seen: set[str] = set()
 
     for pfx in prefix_list:
-        ips, desc = _expand_prefix_to_targets(pfx, budget)
-        notes.append(desc)
-        for ip in ips:
-            if ip not in seen:
-                seen.add(ip)
-                all_ips.append(ip)
+        try:
+            normalized = str(ipaddress.ip_network(pfx, strict=False))
+        except ValueError as exc:
+            notes.append(f"跳过无效前缀 {pfx}: {exc}")
+            continue
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        all_prefixes.append(normalized)
 
-    if not all_ips:
+    if not all_prefixes:
         return "所有前缀展开后无有效地址，请检查输入。\n" + "\n".join(notes)
 
-    tmp_path = _make_temp_submission_file("submit_prefix", all_ips)
+    notes.insert(0, f"保留 {len(all_prefixes):,} 条 CIDR 原样提交，交由 gravity-scanner 流式扩展扫描")
+
+    tmp_path = _make_temp_submission_file("submit_prefix", all_prefixes)
     file_path = str(tmp_path)
 
-    batch_id, submit_error = _submit_batch_file(file_path, ports=scan_ports)
+    batch_id, submit_error = _submit_batch_file(
+        file_path,
+        ports=scan_ports,
+        icmp=use_icmp,
+        parallel_probes=use_parallel_probes,
+    )
     try:
         os.unlink(file_path)
     except OSError:
@@ -2516,8 +2609,10 @@ def submit_scan_prefix(
     return (
         f"批次已创建！\n"
         f"batch_id  : {batch_id}\n"
-        f"提交地址数: {len(all_ips):,}\n"
+        f"提交前缀数: {len(all_prefixes):,}\n"
         f"扫描端口: {', '.join(str(port) for port in scan_ports) if scan_ports else '默认端口策略'}\n"
+        f"ICMP 探测: {'启用' if use_icmp is True else '关闭' if use_icmp is False else '自动'}\n"
+        f"并行端口探测: {'启用' if use_parallel_probes is True else '关闭' if use_parallel_probes is False else '自动'}\n"
         f"展开详情:\n{notes_str}\n"
         f"可调用 get_batch_status(batch_id) 轮询进度。"
     )
@@ -2540,6 +2635,8 @@ def get_batch_status(
         status = status_raw.lower()
         if bid == batch_id or bid.startswith(batch_id):
             scan_ports = str(b.get("scan_ports") or "").strip()
+            scan_icmp = b.get("scan_icmp")
+            scan_parallel_probes = b.get("scan_parallel_probes")
             ssh_alive = _count_alive_reason_in_batch(str(b["id"]), "ssh_banner")
             return (
                 f"批次 {b['id']}\n"
@@ -2548,6 +2645,8 @@ def get_batch_status(
                 f"已扫描  : {b.get('scanned_targets', '?')}\n"
                 f"存活数  : {b.get('alive_targets', '?')}\n"
                 f"扫描端口: {scan_ports or '默认端口策略'}\n"
+                f"ICMP 探测: {'启用' if scan_icmp is True or scan_icmp == 1 else '关闭' if scan_icmp is False or scan_icmp == 0 else '自动'}\n"
+                f"并行端口探测: {'启用' if scan_parallel_probes is True or scan_parallel_probes == 1 else '关闭' if scan_parallel_probes is False or scan_parallel_probes == 0 else '自动'}\n"
                 f"因 SSH 确认存活: {ssh_alive}\n"
                 f"创建时间: {b.get('created_at', '?')}"
             )

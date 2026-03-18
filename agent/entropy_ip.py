@@ -157,7 +157,7 @@ class EntropyIPMiner:
         seed_addresses: list[str],
         *,
         max_patterns: int = 100,
-        sample_limit: int = 100000,
+        sample_limit: int | None = None,
     ) -> dict:
         if max_patterns <= 0:
             return {
@@ -173,7 +173,7 @@ class EntropyIPMiner:
                 "encoded_text": "",
             }
 
-        if sample_limit <= 1:
+        if sample_limit is not None and sample_limit <= 1:
             raise EntropyIPError("sample_limit 必须 > 1")
 
         if not self.home.exists():
@@ -208,7 +208,7 @@ class EntropyIPMiner:
                 "encoded_text": "",
             }
 
-        used = seeds_hex[:sample_limit]
+        used = seeds_hex if sample_limit is None else seeds_hex[:sample_limit]
 
         run_dir = entropy_ip_run_dir("mine")
         ips_path = run_dir / "ips_hex32.txt"

@@ -259,10 +259,26 @@ input:checked+.slider::before{transform:translateX(16px)}
             <label>指定 TCP 端口（可选，仅探测这些端口）</label>
             <input type="text" id="scan-ports" placeholder="留空使用默认策略；指定后仅探测这些 TCP 端口；示例：80,443,8080-8082" />
           </div>
+          <div class="form-group">
+            <label>ICMP 探测</label>
+            <select id="scan-icmp">
+              <option value="auto">自动</option>
+              <option value="on">启用</option>
+              <option value="off">关闭</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>并行端口探测</label>
+            <select id="scan-parallel-probes">
+              <option value="auto">自动</option>
+              <option value="on">启用</option>
+              <option value="off">关闭</option>
+            </select>
+          </div>
           <div class="drop-zone" id="drop-zone">
             <input type="file" id="file-input" accept=".txt,.csv,.list,.text" />
             <div class="drop-icon">📂</div>
-            <div class="drop-text">拖拽文件到这里，或 <strong>点击选择文件</strong><br>支持 .txt / .csv，每行一个 IPv4/IPv6 地址或 CIDR 前缀</div>
+            <div class="drop-text">拖拽文件到这里，或 <strong>点击选择文件</strong><br>支持 .txt / .csv，每行一个 IPv4/IPv6 地址、CIDR 或 IP range</div>
           </div>
           <div id="file-info" style="display:none;margin-top:12px">
             <div class="alert alert-info" style="margin:0"><span>📄</span><span id="file-info-text"></span></div>
@@ -315,7 +331,7 @@ input:checked+.slider::before{transform:translateX(16px)}
             <div class="card-title">📊 扫描结果</div>
             <div id="scan-alert"></div>
             <div class="stat-grid">
-              <div class="stat-card stat-blue"><div class="val" id="st-total">—</div><div class="lbl">提交地址数</div></div>
+              <div class="stat-card stat-blue"><div class="val" id="st-total">—</div><div class="lbl">提交目标数</div></div>
               <div class="stat-card stat-green"><div class="val" id="st-alive">—</div><div class="lbl">存活地址数</div></div>
               <div class="stat-card stat-gold"><div class="val" id="st-rate">—</div><div class="lbl">命中率</div></div>
             </div>
@@ -324,6 +340,8 @@ input:checked+.slider::before{transform:translateX(16px)}
               <div class="prog-bar"><div class="prog-fill" id="prog-fill" style="width:0"></div></div>
             </div>
             <div style="margin-top:10px;font-size:12px;color:var(--muted)">扫描端口：<span id="st-ports">默认端口策略</span></div>
+            <div style="margin-top:6px;font-size:12px;color:var(--muted)">ICMP 探测：<span id="st-icmp">自动</span></div>
+            <div style="margin-top:6px;font-size:12px;color:var(--muted)">并行端口探测：<span id="st-parallel-probes">自动</span></div>
             <div style="margin-top:6px;font-size:12px;color:var(--muted)">因 SSH 确认存活：<span id="st-ssh-alive">0</span></div>
             <div style="margin-top:11px;display:flex;gap:9px;align-items:center">
               <span id="batch-status-label" style="font-size:12px;color:var(--muted)"></span>
@@ -856,6 +874,8 @@ async function uploadFile(){
   const form=new FormData();form.append('file',selFile);
   const scanPorts=(document.getElementById('scan-ports').value||'').trim();
   if(scanPorts)form.append('ports',scanPorts);
+  form.append('icmp',(document.getElementById('scan-icmp').value||'auto').trim());
+  form.append('parallel_probes',(document.getElementById('scan-parallel-probes').value||'auto').trim());
   try{
     const r=await fetch('/api/scan/upload',{method:'POST',body:form});
     const d=await r.json();
@@ -865,6 +885,8 @@ async function uploadFile(){
     document.getElementById('upload-status').innerHTML='已入队 '+priHtml;
     document.getElementById('st-total').textContent=(d.submitted_count||0).toLocaleString();
     document.getElementById('st-ports').textContent=(d.scan_ports&&d.scan_ports.length)?d.scan_ports.join(', '):'默认端口策略';
+    document.getElementById('st-icmp').textContent=d.scan_icmp===true?'启用':d.scan_icmp===false?'关闭':'自动';
+    document.getElementById('st-parallel-probes').textContent=d.scan_parallel_probes===true?'启用':d.scan_parallel_probes===false?'关闭':'自动';
     document.getElementById('st-ssh-alive').textContent='0';
     document.getElementById('scan-result-card').style.display='block';
     document.getElementById('scan-alert').innerHTML='';
@@ -937,6 +959,8 @@ async function refreshStatus(silent){
     document.getElementById('st-rate').textContent=(d.hit_rate||0).toFixed(2)+'%';
     document.getElementById('st-total').textContent=(d.total_targets||0).toLocaleString();
     document.getElementById('st-ports').textContent=d.scan_ports||'默认端口策略';
+    document.getElementById('st-icmp').textContent=d.scan_icmp===true?'启用':d.scan_icmp===false?'关闭':'自动';
+    document.getElementById('st-parallel-probes').textContent=d.scan_parallel_probes===true?'启用':d.scan_parallel_probes===false?'关闭':'自动';
     document.getElementById('st-ssh-alive').textContent=(d.ssh_alive_targets||0).toLocaleString();
     const pg=d.progress||0;document.getElementById('prog-fill').style.width=pg+'%';document.getElementById('prog-txt').textContent=pg.toFixed(1)+'%';
     const st={completed:'✅ 扫描 finished',running:'🔄 扫描中',pending:'⏳ 等待中',failed:'❌ 失败',stopped:'⏹ 已停止'};
