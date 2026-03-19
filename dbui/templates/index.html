@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gravity Data Console</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">Standalone Data Visualization UI</p>
+        <h1>Gravity Data Console</h1>
+        <p class="subtitle">统一浏览 SQLite 批次库和 PostgreSQL 主库，支持表级统计、分页浏览、列分布和只读 SQL 查询。</p>
+      </div>
+      <div class="hero-card">
+        <div class="metric">
+          <span>SQLite Sources</span>
+          <strong id="sqliteCount">0</strong>
+        </div>
+        <div class="metric">
+          <span>PostgreSQL</span>
+          <strong id="pgStatus">未连接</strong>
+        </div>
+      </div>
+    </header>
+
+    <section class="config-panel card">
+      <div class="config-header">
+        <div>
+          <h2>连接配置</h2>
+          <p>PostgreSQL 默认使用 gravity-scanner 的主库地址，可在这里临时切换。</p>
+        </div>
+        <button id="refreshBtn" class="btn ghost">刷新数据源</button>
+      </div>
+      <div class="config-row">
+        <input id="pgUrlInput" type="text" spellcheck="false" placeholder="postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner">
+        <button id="savePgBtn" class="btn">保存并测试</button>
+      </div>
+      <p id="configStatus" class="status-line"></p>
+    </section>
+
+    <main class="layout">
+      <aside class="sidebar">
+        <section class="card panel">
+          <div class="panel-head">
+            <div>
+              <h3>数据源</h3>
+              <p class="panel-copy">自动发现本地 SQLite，并在这里挂接 PostgreSQL 主库。</p>
+            </div>
+            <span id="sourceCountBadge" class="badge">0</span>
+          </div>
+          <div id="sourceList" class="source-list"></div>
+        </section>
+
+        <section class="card panel">
+          <div class="panel-head">
+            <div>
+              <h3>表清单</h3>
+              <p class="panel-copy">先选数据源，再从这里切换表或视图。</p>
+            </div>
+            <span id="tableCountBadge" class="badge">0</span>
+          </div>
+          <canvas id="tableChart" height="180"></canvas>
+          <div id="tableList" class="table-list"></div>
+        </section>
+      </aside>
+
+      <section class="main-panel">
+        <section class="card panel overview-panel">
+          <div class="overview-grid">
+            <div class="overview-card">
+              <span class="label">当前源</span>
+              <strong id="selectedSourceLabel">未选择</strong>
+            </div>
+            <div class="overview-card">
+              <span class="label">当前表</span>
+              <strong id="selectedTableLabel">未选择</strong>
+            </div>
+            <div class="overview-card">
+              <span class="label">总行数</span>
+              <strong id="totalRowsLabel">-</strong>
+            </div>
+            <div class="overview-card">
+              <span class="label">列数</span>
+              <strong id="columnCountLabel">-</strong>
+            </div>
+          </div>
+        </section>
+
+        <section class="card panel controls-panel">
+          <div class="panel-head split-head">
+            <div>
+              <h3>浏览控制</h3>
+              <p class="panel-copy">搜索当前表、切页，并为分布图切换字段。</p>
+            </div>
+          </div>
+          <div class="toolbar primary-toolbar">
+            <input id="tableSearchInput" type="text" placeholder="搜索当前表内容">
+            <button id="searchBtn" class="btn">查询</button>
+          </div>
+          <div class="toolbar secondary-toolbar">
+            <select id="distributionColumnSelect"></select>
+            <button id="prevPageBtn" class="btn ghost">上一页</button>
+            <button id="nextPageBtn" class="btn ghost">下一页</button>
+          </div>
+          <div class="status-row">
+            <p id="tableStatus" class="status-line"></p>
+            <span id="pageInfo" class="muted">第 1 页</span>
+          </div>
+        </section>
+
+        <section class="card panel chart-panel">
+          <div class="panel-head">
+            <div>
+              <h3>列分布</h3>
+              <p class="panel-copy">Top 12 取值，帮助快速判断数据倾斜和热点字段。</p>
+            </div>
+            <span class="muted">Top 12</span>
+          </div>
+          <canvas id="distributionChart" height="240"></canvas>
+        </section>
+
+        <section class="card panel data-panel">
+          <div class="panel-head">
+            <div>
+              <h3>表数据</h3>
+              <p class="panel-copy">分页浏览当前表，适合快速抽样和检查字段内容。</p>
+            </div>
+          </div>
+          <div class="table-wrap main-table-wrap">
+            <table id="dataTable">
+              <thead></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card panel sql-panel">
+          <div class="panel-head">
+            <div>
+              <h3>只读 SQL</h3>
+              <p class="panel-copy">仅允许 `SELECT` / `WITH`，可直接对当前源做自由查询。</p>
+            </div>
+            <span class="muted">只读模式</span>
+          </div>
+          <textarea id="sqlInput" rows="8" spellcheck="false" placeholder="SELECT * FROM batches LIMIT 50"></textarea>
+          <div class="toolbar sql-toolbar">
+            <button id="runSqlBtn" class="btn">运行 SQL</button>
+            <span id="sqlStatus" class="status-line"></span>
+          </div>
+          <div class="table-wrap compact sql-table-wrap">
+            <table id="sqlTable">
+              <thead></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

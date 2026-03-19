@@ -1,5 +1,7 @@
 # Scanv6
 
+> Repository note (2026-03-19): This is the upstream scanner README. In GravityAgent it is typically consumed through the integrated 6Sense bridge rather than invoked directly from the main platform docs.
+
 An IPv6 based Internet Scanner
 
 ## Usage
@@ -65,4 +67,3 @@ By default, the scanner runs in normal mode (i.e., performing an actual Internet
 
 ## License
 `scanv6` is licensed under Apache 2.0. For more information, see the LICENSE file.
-

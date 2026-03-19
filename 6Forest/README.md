@@ -1,6 +1,7 @@
 
-
 # 6Forest
+
+> Repository note (2026-03-19): This file is the upstream algorithm README. In this repository, prefer the engineered entrypoint in `agent/sixforest.py` and the high-level docs in `/home/mlnba4090/final/README.md`.
 
 This is a demo for IPv6 address generation by learning the distribution of known active addresses. Its idea is introduced in the paper "6Forest: An Ensemble Learning-based Approach to Target Generation for Internet-wide IPv6 Scanning".
 

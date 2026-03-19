@@ -1,14 +1,19 @@
 # IPv6 Intelligence Agent
 
-`gravity-scanner` 的交互式查询与分析前端，读取共享 DB 目录 `/home/mlnba4090/final/`。
+更新时间：2026-03-19
+
+`gravity-scanner` 的交互式查询与分析前端，读取共享数据目录 `/home/mlnba4090/final/`。当前主数据面由 PostgreSQL 主库、批次级 SQLite、Web 自身 `users.db` 和独立 `dbui` 共同组成。
 
 ## 文件结构
 
 ```
 final/
-├── master.db                   # Scanner 主库（批次列表）
+├── master.db                   # 旧版兼容主库（当前 scanner 主库已改 PostgreSQL）
 ├── data/
 │   └── batch_<id>.db           # 各批次扫描结果
+├── dbui/                       # 独立只读数据可视化 WebUI
+├── agent/
+│   └── users.db                # Web 平台用户/聊天/配置 SQLite
 ├── runs/                       # 运行期产物根目录
 │   ├── agent/
 │   │   ├── exports/
@@ -34,6 +39,13 @@ final/
     ├── runtime_paths.py        # 运行期路径规范
     └── org_ipv6_mapping.json   # 组织 → IPv6 前缀映射
 ```
+
+## 数据存储约定
+
+- `gravity-scanner` 主库：PostgreSQL，保存批次、任务、lease、result spool 等元数据
+- `data/batch_<id>.db`：每个批次自己的 SQLite 结果库
+- `agent/users.db`：Web 平台用户、配置、聊天历史
+- `dbui/`：统一只读浏览 PostgreSQL 与 SQLite 的独立数据控制台
 
 ## 路径规范
 

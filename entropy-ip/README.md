@@ -1,5 +1,7 @@
 # Entropy/IP
 
+> Repository note (2026-03-19): This file is the upstream README. In this repository, the production-facing wrapper is `agent/entropy_ip.py`, and Python 3 compatibility helpers live under `agent/vendor/entropy-ip-py3/`.
+
 This code implements the Entropy/IP algorithm, as published in:
 
 > P. Foremski, D. Plonka, A. Berger, *Entropy/IP: Uncovering Structure in IPv6 Addresses*, Proceedings of the 2016 Internet Measurement Conference. ACM, 2016.

@@ -1,5 +1,7 @@
 # Entropy/IP
 
+> Repository note (2026-03-19): This directory is the Python 3 compatible copy used by GravityAgent. The higher-level integration lives in `agent/entropy_ip.py`.
+
 This code implements the Entropy/IP algorithm, as published in:
 
 > P. Foremski, D. Plonka, A. Berger, *Entropy/IP: Uncovering Structure in IPv6 Addresses*, Proceedings of the 2016 Internet Measurement Conference. ACM, 2016.

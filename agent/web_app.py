@@ -23,6 +23,7 @@ for _path in (AGENT_DIR, BASE_DIR):
         sys.path.insert(0, _path_str)
 
 from dns_server_find.expand_public_ipv4 import write_ip_export
+from postgres_fallback import get_batch_by_id as pg_get_batch_by_id, list_batches as pg_list_batches
 from runtime_paths import agent_temp_path, ensure_runtime_roots
 
 BASE_DIR     = BASE_DIR
@@ -55,6 +56,7 @@ DEFAULT_CONFIG = {
     "llm_base_url": "https://api.minimaxi.com/v1",
     "llm_model":    "MiniMax-M2.5",
     "scanner_api":  "http://127.0.0.1:3000",
+    "scanner_db_url": os.getenv("GRAVITY_DB_URL", os.getenv("DATABASE_URL", "postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner")),
     "scanner_user": SCANNER_USER_DEFAULT,
     "scanner_password": SCANNER_PASSWORD_DEFAULT,
     "proxy_url":    "http://127.0.0.1:7890",
@@ -412,6 +414,14 @@ def _get_batch_info(bid: str, cfg: dict|None=None) -> dict|None:
                     "status": _normalize_status(str(b.get("status", ""))),
                     "submitted_by": submitted_by,
                 }
+    pg_row = pg_get_batch_by_id(bid, db_url=(cfg or DEFAULT_CONFIG).get("scanner_db_url"))
+    if isinstance(pg_row, dict):
+        return {
+            **pg_row,
+            "status_raw": pg_row.get("status", ""),
+            "status": _normalize_status(str(pg_row.get("status", ""))),
+            "submitted_by": str(pg_row.get("submitted_by") or "").strip(),
+        }
     if MASTER_DB.exists():
         try:
             conn=sqlite3.connect(f"file:{MASTER_DB}?mode=ro",uri=True)
@@ -1501,6 +1511,37 @@ def api_scan_batches():
                 "scan_parallel_probes": b.get("scan_parallel_probes"),
                 "submitted_by":submitted_uid,
                 "submitted_name":submitted_name})
+        return jsonify(result)
+    pg_rows = pg_list_batches(limit=200, db_url=cfg.get("scanner_db_url"))
+    if isinstance(pg_rows, list):
+        result=[]
+        for b in pg_rows:
+            bid=b.get("id","")
+            owner=ownership_map.get(bid,{})
+            submitted_uid = str(b.get("submitted_by") or "").strip()
+            if not submitted_uid or submitted_uid.lower() == "unknown":
+                submitted_uid = str(owner.get("user_id") or "").strip()
+            if owned is not None and (bid not in owned and submitted_uid != uid):
+                continue
+            t=b.get("total_targets",0) or 0
+            a=b.get("alive_targets",0) or 0
+            submitted_name = owner.get("user_name") or user_name_map.get(submitted_uid, submitted_uid)
+            result.append({
+                "id": bid,
+                "name": b.get("name",""),
+                "status_raw": b.get("status",""),
+                "status": _normalize_status(str(b.get("status",""))),
+                "total_targets": t,
+                "scanned_targets": b.get("scanned_targets",0),
+                "alive_targets": a,
+                "hit_rate": round(a/t*100,2) if t else 0.0,
+                "created_at": b.get("created_at",""),
+                "scan_ports": str(b.get("scan_ports","") or ""),
+                "scan_icmp": b.get("scan_icmp"),
+                "scan_parallel_probes": b.get("scan_parallel_probes"),
+                "submitted_by": submitted_uid,
+                "submitted_name": submitted_name,
+            })
         return jsonify(result)
     if MASTER_DB.exists():
         try:

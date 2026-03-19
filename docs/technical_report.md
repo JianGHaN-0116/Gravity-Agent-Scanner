@@ -1,6 +1,6 @@
 # GravityAgent 项目技术报告
 
-更新时间：2026-03-13
+更新时间：2026-03-19
 
 ## 1. 项目概述
 
@@ -32,7 +32,7 @@ GravityAgent 是一个面向 IPv6 扫描场景的工程化平台。它的目标�
 
 由 `gravity-scanner` 提供批次管理、任务分发、扫描结果落库和结果导出接口。它维护：
 
-1. 主库 `master.db`：保存批次摘要、任务状态、进度等元数据。
+1. PostgreSQL 主库：保存批次摘要、任务状态、lease、结果暂存等元数据。
 2. 批次结果库 `data/batch_<id>.db`：保存每个批次的主机级和服务级结果。
 
 #### 第二层：识别与指纹层
@@ -89,9 +89,10 @@ final/
 ├── README.md
 ├── docs/
 │   └── technical_report.md
-├── master.db
+├── master.db                   # 旧版兼容主库
 ├── data/
 │   └── batch_<id>.db
+├── dbui/
 ├── runs/
 │   ├── agent/
 │   │   ├── exports/
@@ -143,10 +144,10 @@ final/
 
 #### 3.1.1 启动入口
 
-主入口在 `gravity-scanner/src/main.rs`。默认主库路径是：
+主入口在 `gravity-scanner/src/main.rs`。当前默认主库连接串是：
 
 ```text
-/home/mlnba4090/final/master.db
+postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner
 ```
 
 同时程序会确保 `/home/mlnba4090/final/data` 存在，用于保存分批次的 SQLite 结果库。
@@ -285,7 +286,7 @@ final/
 Agent 的数据访问主要包括两类：
 
 1. 从 scanner API 获取批次导出文本。
-2. 直接读取 `master.db` 和 `data/batch_<id>.db`。
+2. 直接读取本地兼容库与 `data/batch_<id>.db`，必要时回退到 API。
 
 核心函数包括：
 
@@ -331,6 +332,15 @@ Web 端使用 `agent/users.db` 保存：
 ```text
 /home/mlnba4090/final/download/<uid>/
 ```
+
+### 3.5 独立数据可视化 WebUI
+
+`dbui/app.py` 是独立于 `agent/web_app.py` 的只读数据控制台，负责：
+
+1. 自动发现仓库内 SQLite 数据库。
+2. 连接 gravity-scanner PostgreSQL 主库。
+3. 统一浏览表、字段、样本数据和分布。
+4. 执行只读 SQL 查询。
 
 #### 3.4.2 后台聊天任务
 

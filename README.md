@@ -1,5 +1,7 @@
 # GravityAgent
 
+更新时间：2026-03-19
+
 一个面向 IPv6 扫描场景的工程化平台：把研究型地址生成算法、批量扫描系统、组织情报查询、多用户 Web 入口和文件归档串成一个闭环。
 
 它不是单独复现某一篇论文，而是把 `6Graph`、`6Forest`、`Entropy/IP`、`6Sense` 和 `gravity-scanner` 接到同一套可运行、可追踪、可落库的工作流里。
@@ -16,7 +18,7 @@ GravityAgent 解决的是第二个问题，并尽量把第一个问题做成可�
 - 从已有扫描结果中提取组织相关的存活 IPv6 地址
 - 用多种算法做地址模式挖掘和候选生成
 - 自动把候选地址提交给扫描器
-- 把扫描结果写回 SQLite
+- 把扫描结果写回 PostgreSQL 主库与批次级 SQLite 结果库
 - 通过命令行或 Web 持续查询、导出、复用
 
 一句话概括：
@@ -62,10 +64,11 @@ User / Browser / CLI
                              v                               |
                       gravity-scanner <----------------------+
                              |
-              +--------------+---------------+
-              |                              |
-              v                              v
-          master.db                  data/batch_<id>.db
+      +----------------------+-------------------+-------------------+
+      |                      |                   |                   |
+      v                      v                   v                   v
+  PostgreSQL master     data/batch_<id>.db   agent/users.db      dbui/app.py
+  (批次/任务元数据)        (批次结果 SQLite)     (Web 用户数据)       (只读数据控制台)
 ```
 
 这套结构里最重要的设计不是“接了很多算法”，而是统一了它们的输入输出语义：
@@ -99,11 +102,12 @@ final/
 │   ├── nmap_fingerprints.py       # 指纹库解析与相似度打分
 │   └── README.md                  # 子模块说明
 ├── gravity-scanner/               # Rust 扫描系统
+├── dbui/                          # 独立只读数据可视化 WebUI
 ├── 6Graph/                        # 6Graph 源码
 ├── 6Forest/                       # 6Forest 源码
 ├── entropy-ip/                    # Entropy/IP 源码
 ├── 6SENSE/                        # 6Sense 代码和静态资产
-├── master.db                      # 批次摘要库
+├── master.db                      # 旧版兼容主库（当前 scanner 主库已改 PostgreSQL）
 ├── data/                          # 每个批次的结果库
 ├── runs/                          # 统一运行期产物
 ├── upload/                        # Web 上传目录
@@ -119,7 +123,7 @@ final/
 - 批次创建
 - 任务分发
 - 结果回收
-- SQLite 落库
+- PostgreSQL 主库 + SQLite 批次库落盘
 - 导出文本结果
 
 它是“执行层”，不是“算法层”。
@@ -199,7 +203,7 @@ final/
 4. 算法适配层生成模式文件或候选地址文件
 5. Agent 自动把候选地址提交给 `gravity-scanner`
 6. `gravity-scanner` 创建批次并执行扫描
-7. 结果写入 `master.db` 和 `data/batch_<id>.db`
+7. 结果写入 PostgreSQL 主库和 `data/batch_<id>.db`
 8. Web 或 CLI 再次查询批次结果并导出存活地址
 
 这意味着“预测”在这里不是纯离线实验，而是可追踪的线上闭环。
@@ -211,6 +215,7 @@ final/
 - Python `3.9+`
 - Rust 工具链（如果需要构建 `gravity-scanner`）
 - SQLite
+- PostgreSQL
 - `curl`
 
 Python 依赖可按下面安装：
@@ -261,10 +266,22 @@ cd /home/mlnba4090/final/gravity-scanner
 cargo run --release
 ```
 
-默认会使用仓库根目录下的：
+推荐显式指定 PostgreSQL 主库：
 
-- `master.db`
-- `data/`
+```bash
+cargo run --release -- master --db-url postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner
+```
+
+批次结果仍会写入仓库根目录下的 `data/`。
+
+### 5. 启动独立数据可视化 WebUI
+
+```bash
+cd /home/mlnba4090/final/dbui
+python3 app.py
+```
+
+默认监听 `0.0.0.0:5055`，用于只读浏览 PostgreSQL 主库、批次 SQLite、`agent/users.db` 等数据。
 
 ## 运行期目录约定
 
@@ -450,7 +467,7 @@ Web 常用接口包括：
 - 把“生成目标”接成“生成 -> 扫描 -> 回收 -> 导出”的闭环
 - 兼容 CLI 与多用户 Web 两种入口
 - 对运行期路径、临时文件、训练目录、归档文件做了规范化管理
-- 用 SQLite 让批次结果具备可查询、可重放、可追踪的特性
+- 用 PostgreSQL 主库 + SQLite 批次库让扫描结果具备可查询、可重放、可追踪的特性
 - 在 `6Sense` 这种高依赖算法上补足了环境探测、自动训练和资产管理
 
 这类工作通常不会出现在论文里，但决定了系统是否真的能跑、能维护、能扩展。
@@ -482,7 +499,7 @@ Web 常用接口包括：
 优先检查两件事：
 
 - `agent/org_ipv6_mapping.json` 里是否有该组织
-- `master.db` 和 `data/batch_<id>.db` 里是否已有相关扫描结果
+- PostgreSQL 主库和 `data/batch_<id>.db` 里是否已有相关扫描结果
 
 ### 3. 为什么生成了候选地址，但结果为空
 
@@ -499,6 +516,7 @@ Web 常用接口包括：
 - 项目汇报报告：[docs/presentation_report.md](docs/presentation_report.md)
 - 技术报告：[docs/technical_report.md](docs/technical_report.md)
 - Agent 说明：[agent/README.md](agent/README.md)
+- 数据控制台说明：[dbui/README.md](dbui/README.md)
 - service_identify 说明：[service_identify/README.md](service_identify/README.md)
 
 ## 参考算法与论文

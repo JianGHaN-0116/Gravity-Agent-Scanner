@@ -1,5 +1,7 @@
 # 6Graph
 
+> Repository note (2026-03-19): This file is the upstream algorithm README. In this repository, prefer the engineered entrypoint in `agent/sixgraph.py` and the high-level docs in `/home/mlnba4090/final/README.md`.
+
 This is a tool for IPv6 address pattern mining by learning the distribution of known active addresses. Its idea is introduced in the paper "6Graph: A Graph-Theoretic Approach to Address Pattern Mining for Internet-wide IPv6 Scanning".
 
 

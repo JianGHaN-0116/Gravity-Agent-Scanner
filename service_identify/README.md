@@ -1,5 +1,7 @@
 # service_identify
 
+文档更新时间：2026-03-19
+
 一个面向 IPv6 的 TCP/UDP 服务探测模块，直接使用本地指纹库做服务与 OS 识别，同时兼容本仓库 `agent/agent.py` 里的 `ServiceIdentifier` 调用接口。
 
 ## 当前能力
@@ -38,6 +40,8 @@
 - 对 SSH 和其他有首包 banner 的文本协议，会继续尝试原始 TCP `SYN -> ACK -> (可选 PSH)` 流程做二次确认。
 
 ## 命令行示例
+
+说明：该模块的运行状态与产物仍主要落在 `runs/` 目录；数据库侧结果可通过 `/home/mlnba4090/final/dbui` 的只读数据控制台联动查看。
 
 ```bash
 python -m service_identify 2001:da8:7005:395::44 -p 22,80,81,443,8080,8082,8088,8090

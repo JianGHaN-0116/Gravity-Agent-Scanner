@@ -1,4 +1,7 @@
 # Aliasv6
+
+> Repository note (2026-03-19): This is the upstream dealiaser README. In this repository it is used as a dependency of the integrated 6Sense pipeline rather than a standalone first-class entrypoint.
+
 This is the dealiaser component of 6Sense project, which operates on Golang v1.20+ and works on the following principles:
 
 - It works as a lookup table rather than performing actual dealiasing. It inserts a list of given prefixes as a compressed trie, and performs lookups on the constructed radix-like tree. These given prefixes should be known alias prefixes.

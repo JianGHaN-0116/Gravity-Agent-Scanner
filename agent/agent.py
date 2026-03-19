@@ -50,6 +50,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 from dns_server_find import get_dns_discovery_manager
 from dns_server_find.cidr_utils import expand_ipv4_int_range, iter_ipv4_chunk_bounds
+from postgres_fallback import list_batches as pg_list_batches
 from runtime_paths import agent_export_path, agent_temp_path, ensure_runtime_roots
 from service_identify import ServiceIdentifyError, ServiceIdentifier
 from sixforest import SixForestError, SixForestMiner
@@ -65,6 +66,7 @@ MASTER_DB        = BASE_DIR / "master.db"
 BATCH_DB_DIR     = BASE_DIR / "data"
 ORG_MAPPING_FILE = AGENT_DIR / "org_ipv6_mapping.json"
 SCANNER_API      = "http://127.0.0.1:3000"
+SCANNER_DB_URL   = os.getenv("GRAVITY_DB_URL", os.getenv("DATABASE_URL", "postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner"))
 SCANNER_USER     = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
 SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
 SCANNER_TIMEOUT  = 10.0
@@ -124,6 +126,10 @@ def _get_all_batches() -> list[dict]:
     api_data = _scanner_api_get("/api/batch")
     if isinstance(api_data, list):
         return [dict(row) for row in api_data]
+
+    pg_rows = pg_list_batches(limit=200, db_url=SCANNER_DB_URL)
+    if isinstance(pg_rows, list):
+        return [dict(row) for row in pg_rows]
 
     conn = _open_ro(MASTER_DB)
     if conn is None:

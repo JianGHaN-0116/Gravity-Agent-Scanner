@@ -1,5 +1,7 @@
 # 6Sense: Internet-Wide IPv6 Scanning and its Security Applications
 
+> Repository note (2026-03-19): This file documents the upstream 6Sense workflow. In GravityAgent, the integrated entrypoints are `agent/sixsense.py`, `agent/sixsense_bridge.py`, and `agent/sixsense_train.py`.
+
 ## Setup & Run
 
 Please follow this order to set up each component.
@@ -52,4 +54,3 @@ When both the Scanner and the Dealiaser are built, and you have your dataset, yo
 ## License
 
 6Sense is licensed under Apache 2.0. For more information, see the LICENSE file.
-

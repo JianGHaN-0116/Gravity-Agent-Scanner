@@ -1,5 +1,7 @@
 # DNS Server Find
 
+文档更新时间：2026-03-19
+
 `dns_server_find` 提供一条独立于 `gravity-scanner` 批次库的自动化流水线，用于：
 
 1. 把 IPv4 前缀切分成多个 `gravity-scanner` 批次扫描。
@@ -21,6 +23,7 @@
 - Worker/runtime 临时文件: `dns_server_find/runtime/`
 - 代码入口: `dns_server_find/pipeline.py`
 - IP 展开脚本: `dns_server_find/expand_public_ipv4.py`（已支持 IPv4 / IPv6）
+- 可视化查看：可通过 `/home/mlnba4090/final/dbui` 里的独立数据控制台直接只读浏览该 SQLite
 
 ## 主要表
 
