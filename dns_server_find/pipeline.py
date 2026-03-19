@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import ipaddress
 import json
 import os
@@ -18,6 +17,10 @@ from typing import Any
 import httpx
 
 from dns_server_find.cidr_utils import address_from_int, iter_ipv4_chunk_bounds
+from dns_server_find.special_use import (
+    is_full_ipv4_space,
+    iter_ipv4_public_chunk_bounds,
+)
 
 MODULE_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = MODULE_DIR / "runtime"
@@ -65,15 +68,15 @@ def _format_prefix_batch_name(prefix: str, batch_seq: int) -> str:
     return _safe_name(f"{prefix}_{batch_seq:06d}", f"dns_batch_{batch_seq:06d}")[:120]
 
 
-def _write_ipv4_csv_range(file_path: Path, start_int: int, end_int: int) -> int:
-    count = 0
-    with file_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["ip"])
-        for value in range(start_int, end_int + 1):
-            writer.writerow([str(address_from_int(value, 4))])
-            count += 1
-    return count
+def _write_ipv4_range_submission(file_path: Path, start_int: int, end_int: int) -> int:
+    start_ip = str(address_from_int(start_int, 4))
+    end_ip = str(address_from_int(end_int, 4))
+    with file_path.open("w", encoding="utf-8") as handle:
+        if start_int == end_int:
+            handle.write(f"{start_ip}\n")
+        else:
+            handle.write(f"{start_ip}-{end_ip}\n")
+    return (end_int - start_int) + 1
 
 
 def _normalize_prefixes(prefixes: list[str] | None) -> list[str]:
@@ -716,11 +719,20 @@ class DnsDiscoveryManager:
                 next_ip_int = 0
                 continue
 
-            bounds_iter = iter_ipv4_chunk_bounds(
-                network,
-                chunk_size=batch_size,
-                start_int=cursor,
-                end_int=end_int,
+            bounds_iter = (
+                iter_ipv4_public_chunk_bounds(
+                    network,
+                    chunk_size=batch_size,
+                    start_int=cursor,
+                    end_int=end_int,
+                )
+                if is_full_ipv4_space(network)
+                else iter_ipv4_chunk_bounds(
+                    network,
+                    chunk_size=batch_size,
+                    start_int=cursor,
+                    end_int=end_int,
+                )
             )
             chunk_bounds = next(bounds_iter, None)
             if chunk_bounds is None:
@@ -757,8 +769,10 @@ class DnsDiscoveryManager:
         chunk: GeneratedChunk,
     ) -> tuple[str | None, str | None]:
         batch_name = _format_prefix_batch_name(chunk.prefix, chunk.batch_seq)
-        temp_path = RUNTIME_DIR / f"{run_id}_{chunk.batch_seq:06d}_{uuid.uuid4().hex}.csv"
-        written_count = _write_ipv4_csv_range(temp_path, chunk.start_int, chunk.end_int)
+        temp_path = RUNTIME_DIR / f"{run_id}_{chunk.batch_seq:06d}_{uuid.uuid4().hex}.txt"
+        written_count = _write_ipv4_range_submission(
+            temp_path, chunk.start_int, chunk.end_int
+        )
         try:
             batch_id, error = self._submit_batch_file(
                 scanner_api=str(run["scanner_api"]),
@@ -1219,7 +1233,12 @@ class DnsDiscoveryManager:
                 with file_path.open("rb") as handle:
                     resp = client.post(
                         f"{scanner_api}/api/batch",
-                        params={"batch_name": batch_name},
+                        params={
+                            "batch_name": batch_name,
+                            "ports": "53",
+                            "icmp": "false",
+                            "parallel_probes": "true",
+                        },
                         files={"file": (file_path.name, handle, "text/plain")},
                         auth=(scanner_user, scanner_password),
                     )

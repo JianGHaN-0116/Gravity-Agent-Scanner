@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::env;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 use uuid::Uuid;
@@ -28,14 +28,11 @@ const DEFAULT_INLINE_EXPAND_MAX_HOSTS: usize = 16_777_216;
 const MAX_INLINE_EXPAND_MAX_HOSTS: usize = 16_777_216;
 const DEFAULT_AGENT_LEASE_MAX_TARGETS: usize = 200_000;
 const MAX_AGENT_LEASE_MAX_TARGETS: usize = 200_000;
-const FULL_IPV4_EXCLUDED_RANGES: &[(u32, u32)] = &[
-    (0x0000_0000, 0x00FF_FFFF), // 0.0.0.0/8
-    (0x0A00_0000, 0x0AFF_FFFF), // 10.0.0.0/8
-    (0x7F00_0000, 0x7FFF_FFFF), // 127.0.0.0/8
-    (0xA9FE_0000, 0xA9FE_FFFF), // 169.254.0.0/16
-    (0xAC10_0000, 0xAC1F_FFFF), // 172.16.0.0/12
-    (0xC0A8_0000, 0xC0A8_FFFF), // 192.168.0.0/16
-];
+const DEFAULT_RESULT_QUEUE_LOW_WATERMARK: usize = 2_048;
+const DEFAULT_RESULT_SPOOL_BACKLOG_HIGH_WATERMARK: usize = 8_192;
+const FULL_IPV4_EXCLUDED_PREFIXES: &str =
+    include_str!("../../config/ipv4_special_use_prefixes.txt");
+static FULL_IPV4_EXCLUDED_RANGES: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
 
 fn read_env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
     env::var(name)
@@ -53,14 +50,33 @@ fn parse_bool_param(name: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+fn result_queue_low_watermark(capacity: usize) -> usize {
+    read_env_usize(
+        "GRAVITY_RESULT_QUEUE_LOW_WATERMARK",
+        DEFAULT_RESULT_QUEUE_LOW_WATERMARK.min(capacity.max(1)),
+        1,
+        capacity.max(1),
+    )
+}
+
+fn result_spool_backlog_high_watermark() -> usize {
+    read_env_usize(
+        "GRAVITY_RESULT_SPOOL_BACKLOG_HIGH_WATERMARK",
+        DEFAULT_RESULT_SPOOL_BACKLOG_HIGH_WATERMARK,
+        1,
+        1_000_000,
+    )
+}
+
 fn split_full_ipv4_scan_ranges(start: u32, end: u32) -> Option<Vec<(u32, u32)>> {
     if start != 0 || end != u32::MAX {
         return None;
     }
 
-    let mut segments = Vec::with_capacity(FULL_IPV4_EXCLUDED_RANGES.len() + 1);
+    let excluded_ranges = full_ipv4_excluded_ranges();
+    let mut segments = Vec::with_capacity(excluded_ranges.len() + 1);
     let mut cursor = start;
-    for &(skip_start, skip_end) in FULL_IPV4_EXCLUDED_RANGES {
+    for &(skip_start, skip_end) in excluded_ranges {
         if cursor < skip_start {
             segments.push((cursor, skip_start - 1));
         }
@@ -70,6 +86,54 @@ fn split_full_ipv4_scan_ranges(start: u32, end: u32) -> Option<Vec<(u32, u32)>> 
         segments.push((cursor, end));
     }
     Some(segments)
+}
+
+fn full_ipv4_excluded_ranges() -> &'static [(u32, u32)] {
+    FULL_IPV4_EXCLUDED_RANGES
+        .get_or_init(|| {
+            let mut ranges = Vec::new();
+            for raw in FULL_IPV4_EXCLUDED_PREFIXES.lines() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((addr_raw, prefix_raw)) = line.split_once('/') else {
+                    continue;
+                };
+                let Ok(addr) = addr_raw.trim().parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                let Ok(prefix) = prefix_raw.trim().parse::<u8>() else {
+                    continue;
+                };
+                if prefix > 32 {
+                    continue;
+                }
+                let base = ipv4_to_u32(addr);
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix as u32)
+                };
+                let start = base & mask;
+                let end = start | !mask;
+                ranges.push((start, end));
+            }
+
+            ranges.sort_unstable_by_key(|range| range.0);
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+            for (start, end) in ranges {
+                if let Some((_, last_end)) = merged.last_mut() {
+                    if start <= last_end.saturating_add(1) {
+                        *last_end = (*last_end).max(end);
+                        continue;
+                    }
+                }
+                merged.push((start, end));
+            }
+            merged
+        })
+        .as_slice()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -313,7 +377,7 @@ async fn queue_upload_ipv4_range(
         println!(
             "🌐 Batch {}: Full IPv4 scan detected, excluding {} reserved/private ranges.",
             batch_id,
-            FULL_IPV4_EXCLUDED_RANGES.len()
+            full_ipv4_excluded_ranges().len()
         );
     }
 
@@ -456,13 +520,42 @@ async fn heartbeat(
 }
 
 async fn get_stats(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let mut agents: Vec<AgentHeartbeat> = Vec::new();
     let now = chrono::Utc::now().timestamp();
-    state.agents.retain(|_, v| now - v.last_seen < 30);
+    state.prune_stale_agent_state(now, 30);
+    let mut agents: Vec<AgentHeartbeat> = Vec::new();
     for r in state.agents.iter() {
         agents.push(r.value().clone());
     }
-    Json(serde_json::json!({ "agents": agents }))
+    let queue_low_watermark = result_queue_low_watermark(state.result_queue_capacity);
+    let queue = match state.db.get_queue_summary().await {
+        Ok(summary) => summary,
+        Err(e) => {
+            eprintln!("❌ get_stats queue summary error: {}", e);
+            crate::db::QueueSummary {
+                running_batches: 0,
+                completed_batches: 0,
+                failed_batches: 0,
+                stopped_batches: 0,
+                pending_single_tasks: 0,
+                leased_single_tasks: 0,
+                pending_ipv4_range_rows: 0,
+                pending_ipv6_range_rows: 0,
+                leased_ipv4_range_rows: 0,
+                leased_ipv6_range_rows: 0,
+                pending_result_spool_rows: 0,
+                leased_result_spool_rows: 0,
+            }
+        }
+    };
+    Json(serde_json::json!({
+        "agents": agents,
+        "agent_count": state.agents.len(),
+        "preferred_batch_affinities": state.preferred_batches.len(),
+        "result_queue_capacity": state.result_queue_capacity,
+        "result_queue_available": state.result_sender.capacity(),
+        "result_queue_low_watermark": queue_low_watermark,
+        "queue": queue,
+    }))
 }
 
 async fn stop_all_tasks(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
@@ -479,6 +572,7 @@ async fn stop_all_tasks(headers: HeaderMap, State(state): State<Arc<AppState>>) 
 
     let dropped_count = state.db.drop_all_pending_tasks().await.unwrap_or(0);
     let _ = state.db.stop_all_batches().await;
+    state.clear_scheduler_hints();
     println!(
         "🛑 [System] Emergency Stop. Dropped {} tasks.",
         dropped_count
@@ -508,18 +602,55 @@ async fn pull_task(
     let max_targets = q.max_targets.unwrap_or(lease_cap).clamp(1, lease_cap);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     const LEASE_SECONDS: i64 = 600;
+    let result_spool_high_watermark = result_spool_backlog_high_watermark() as i64;
 
     loop {
+        let spool_backlog = match state.db.get_queue_summary().await {
+            Ok(summary) => summary.pending_result_spool_rows + summary.leased_result_spool_rows,
+            Err(e) => {
+                eprintln!("❌ pull_task queue summary error: {}", e);
+                0
+            }
+        };
+        if spool_backlog >= result_spool_high_watermark {
+            if std::time::Instant::now() >= deadline {
+                state.preferred_batches.remove(&agent_id);
+                return Json(TaskResponse {
+                    task_id: None,
+                    batch_id: None,
+                    targets: vec![],
+                    target_ranges: vec![],
+                    ports: vec![],
+                    use_icmp: false,
+                    use_parallel_probes: false,
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            continue;
+        }
+        let preferred_batch_id = state
+            .preferred_batches
+            .get(&agent_id)
+            .map(|entry| entry.value().clone());
         match state
             .db
-            .lease_tasks(&agent_id, max_targets, LEASE_SECONDS)
+            .lease_tasks(
+                &agent_id,
+                preferred_batch_id.as_deref(),
+                max_targets,
+                LEASE_SECONDS,
+            )
             .await
         {
             Ok(Some(bundle)) => {
+                state
+                    .preferred_batches
+                    .insert(agent_id.clone(), bundle.batch_id.clone());
                 return Json(TaskResponse {
                     task_id: Some(bundle.lease_id),
                     batch_id: Some(bundle.batch_id),
                     targets: bundle.targets,
+                    target_ranges: bundle.target_ranges,
                     ports: bundle.ports,
                     use_icmp: bundle.use_icmp,
                     use_parallel_probes: bundle.use_parallel_probes,
@@ -534,10 +665,12 @@ async fn pull_task(
         }
 
         if std::time::Instant::now() >= deadline {
+            state.preferred_batches.remove(&agent_id);
             return Json(TaskResponse {
                 task_id: None,
                 batch_id: None,
                 targets: vec![],
+                target_ranges: vec![],
                 ports: vec![],
                 use_icmp: false,
                 use_parallel_probes: false,
@@ -566,15 +699,24 @@ async fn submit_result(
         return Json(serde_json::json!({ "status": "ok" })).into_response();
     }
 
-    match state.result_sender.try_send(req) {
-        Ok(_) => Json(serde_json::json!({ "status": "accepted" })).into_response(),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "result queue is full, retry later"
-            })),
-        )
-            .into_response(),
+    let spool_id = match state.db.enqueue_result_spool(&req).await {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("❌ enqueue_result_spool failed: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "result spool unavailable"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match state.result_sender.try_send(spool_id) {
+        Ok(_) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            Json(serde_json::json!({ "status": "accepted" })).into_response()
+        }
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -612,7 +754,7 @@ async fn finalize_batch_totals(
     if enqueue_error {
         let _ = state.db.mark_batch_failed(batch_id).await;
     } else if limit_exceeded {
-        let _ = sqlx::query("UPDATE batches SET status = 'Stopped' WHERE id = ?")
+        let _ = sqlx::query("UPDATE batches SET status = 'Stopped' WHERE id = $1")
             .bind(batch_id)
             .execute(&state.db.master_pool)
             .await;
@@ -694,7 +836,7 @@ async fn upload_batch(
                     .into_response()
             }
         },
-        None => custom_ports.is_empty(),
+        None => true,
     };
     let scan_parallel_probes = match params
         .parallel_probes
@@ -712,7 +854,7 @@ async fn upload_batch(
                     .into_response()
             }
         },
-        None => !scan_icmp || !custom_ports.is_empty(),
+        None => true,
     };
     if !scan_icmp && !scan_parallel_probes {
         return (

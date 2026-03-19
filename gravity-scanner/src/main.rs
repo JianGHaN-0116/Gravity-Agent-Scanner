@@ -37,7 +37,10 @@ enum Commands {
     Master {
         #[arg(short, long, default_value = "0.0.0.0:3000")]
         bind: String,
-        #[arg(long, default_value = "sqlite:/home/mlnba4090/final/master.db")]
+        #[arg(
+            long,
+            default_value = "postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner"
+        )]
         db_url: String,
         /// Agent 并发数，0 表示不限制（默认）
         #[arg(short, long, default_value_t = 0)]

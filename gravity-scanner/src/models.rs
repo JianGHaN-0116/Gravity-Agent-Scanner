@@ -131,10 +131,19 @@ pub enum BatchStatus {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TaskTargetRange {
+    pub start: String,
+    pub end: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TaskResponse {
     pub task_id: Option<String>,
     pub batch_id: Option<String>,
+    #[serde(default)]
     pub targets: Vec<String>,
+    #[serde(default)]
+    pub target_ranges: Vec<TaskTargetRange>,
     #[serde(default)]
     pub ports: Vec<u16>,
     #[serde(default)]

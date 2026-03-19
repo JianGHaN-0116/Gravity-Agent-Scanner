@@ -36,8 +36,10 @@ const SSH_BANNER_TIMEOUT_MS: u64 = 1200;
 const DEFAULT_RESULT_SETTLE_IDLE_MS: u64 = 120;
 const DEFAULT_AGENT_PULL_MAX_TARGETS: usize = 200_000;
 const DEFAULT_BURST_SENDER_THREADS: usize = 8;
+const DEFAULT_EXECUTION_TARGET_CHUNK_SIZE: usize = 8_192;
 const MAX_AGENT_PULL_MAX_TARGETS: usize = 200_000;
 const MAX_BURST_SENDER_THREADS: usize = 32;
+const MAX_EXECUTION_TARGET_CHUNK_SIZE: usize = 65_536;
 const PREFERRED_PORTS: [u16; 3] = [22, 80, 443];
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,7 @@ struct EngineTuning {
     result_settle_idle_ms: u64,
     agent_pull_max_targets: usize,
     burst_sender_threads: usize,
+    execution_target_chunk_size: usize,
 }
 
 impl EngineTuning {
@@ -92,6 +95,12 @@ impl EngineTuning {
                 burst_default,
                 1,
                 MAX_BURST_SENDER_THREADS,
+            ),
+            execution_target_chunk_size: read_env_usize(
+                "GRAVITY_EXECUTION_TARGET_CHUNK_SIZE",
+                DEFAULT_EXECUTION_TARGET_CHUNK_SIZE,
+                64,
+                MAX_EXECUTION_TARGET_CHUNK_SIZE,
             ),
         }
     }
@@ -523,6 +532,184 @@ fn tcp_probe_kind(port: u16) -> Option<ProbeKind> {
 #[inline]
 fn default_syn_ports() -> &'static [u16] {
     &[80, 443]
+}
+
+#[inline]
+fn custom_udp_probe_ports(task_ports: &[u16]) -> Vec<u16> {
+    task_ports
+        .iter()
+        .copied()
+        .filter(|port| matches!(*port, 53 | 443))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+enum ActiveTargetRange {
+    V4 { next: u32, end: u32 },
+    V6 { next: u128, end: u128 },
+}
+
+#[derive(Debug, Clone, Default)]
+struct TaskChunkCursor {
+    single_index: usize,
+    range_index: usize,
+    active_range: Option<ActiveTargetRange>,
+}
+
+fn task_target_range_count(target_ranges: &[TaskTargetRange]) -> usize {
+    let mut total = 0usize;
+    for range in target_ranges {
+        let add = match (
+            IpAddr::from_str(range.start.as_str()),
+            IpAddr::from_str(range.end.as_str()),
+        ) {
+            (Ok(IpAddr::V4(start)), Ok(IpAddr::V4(end))) => {
+                let (start, end) = if u32::from(start) <= u32::from(end) {
+                    (u32::from(start), u32::from(end))
+                } else {
+                    (u32::from(end), u32::from(start))
+                };
+                end.saturating_sub(start).saturating_add(1) as usize
+            }
+            (Ok(IpAddr::V6(start)), Ok(IpAddr::V6(end))) => {
+                let (start, end) = if u128::from(start) <= u128::from(end) {
+                    (u128::from(start), u128::from(end))
+                } else {
+                    (u128::from(end), u128::from(start))
+                };
+                usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(usize::MAX)
+            }
+            _ => 0,
+        };
+        total = total.saturating_add(add);
+    }
+    total
+}
+
+fn task_target_count(resp: &TaskResponse) -> usize {
+    resp.targets
+        .len()
+        .saturating_add(task_target_range_count(&resp.target_ranges))
+}
+
+fn collect_next_target_chunk(
+    targets: &[String],
+    target_ranges: &[TaskTargetRange],
+    cursor: &mut TaskChunkCursor,
+    chunk_size: usize,
+) -> Vec<String> {
+    let mut chunk = Vec::with_capacity(chunk_size.max(1));
+
+    while chunk.len() < chunk.capacity() {
+        if cursor.single_index < targets.len() {
+            chunk.push(targets[cursor.single_index].clone());
+            cursor.single_index += 1;
+            continue;
+        }
+
+        if let Some(active_range) = cursor.active_range.as_mut() {
+            match active_range {
+                ActiveTargetRange::V4 { next, end } => {
+                    while *next <= *end && chunk.len() < chunk.capacity() {
+                        chunk.push(Ipv4Addr::from(*next).to_string());
+                        if *next == *end {
+                            break;
+                        }
+                        *next = (*next).saturating_add(1);
+                    }
+                    if *next == *end {
+                        cursor.active_range = None;
+                        cursor.range_index += 1;
+                    }
+                    continue;
+                }
+                ActiveTargetRange::V6 { next, end } => {
+                    loop {
+                        if chunk.len() >= chunk.capacity() {
+                            break;
+                        }
+                        chunk.push(Ipv6Addr::from(*next).to_string());
+                        if *next == *end {
+                            break;
+                        }
+                        *next = (*next).saturating_add(1);
+                    }
+                    if *next == *end {
+                        cursor.active_range = None;
+                        cursor.range_index += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if cursor.range_index >= target_ranges.len() {
+            break;
+        }
+
+        let range = &target_ranges[cursor.range_index];
+        cursor.active_range = match (
+            range.start.parse::<Ipv4Addr>(),
+            range.end.parse::<Ipv4Addr>(),
+            range.start.parse::<Ipv6Addr>(),
+            range.end.parse::<Ipv6Addr>(),
+        ) {
+            (Ok(start), Ok(end), _, _) => {
+                let (start, end) = if u32::from(start) <= u32::from(end) {
+                    (u32::from(start), u32::from(end))
+                } else {
+                    (u32::from(end), u32::from(start))
+                };
+                Some(ActiveTargetRange::V4 { next: start, end })
+            }
+            (_, _, Ok(start), Ok(end)) => {
+                let (start, end) = if u128::from(start) <= u128::from(end) {
+                    (u128::from(start), u128::from(end))
+                } else {
+                    (u128::from(end), u128::from(start))
+                };
+                Some(ActiveTargetRange::V6 { next: start, end })
+            }
+            _ => {
+                cursor.range_index += 1;
+                None
+            }
+        };
+    }
+
+    chunk
+}
+
+fn remove_prepared_targets_from_pending(
+    ctx: &Arc<EngineContext>,
+    prepared_v4: &[Arc<PendingTargetV4>],
+    prepared_v6: &[Arc<PendingTargetV6>],
+) {
+    for target in prepared_v4 {
+        ctx.pending_v4.remove(&target.ip);
+    }
+    for target in prepared_v6 {
+        ctx.pending_v6.remove(&target.ip);
+    }
+}
+
+async fn wait_for_result_settle(ctx: &Arc<EngineContext>) {
+    let settle_start = std::time::Instant::now();
+    let mut last_change = settle_start;
+    let mut last_alive = ctx.found_targets.len();
+    loop {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let now_alive = ctx.found_targets.len();
+        if now_alive != last_alive {
+            last_alive = now_alive;
+            last_change = std::time::Instant::now();
+        }
+        if last_change.elapsed() >= Duration::from_millis(ctx.tuning.result_settle_idle_ms)
+            || settle_start.elapsed() >= Duration::from_millis(ctx.tuning.scan_timeout_ms)
+        {
+            break;
+        }
+    }
 }
 
 fn seq_from_cookie(cookie: u32) -> u16 {
@@ -1058,6 +1245,7 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
                 task_id: None,
                 batch_id: None,
                 targets: vec![],
+                target_ranges: vec![],
                 ports: vec![],
                 use_icmp: false,
                 use_parallel_probes: false,
@@ -1068,11 +1256,11 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
             }
         };
 
-        if resp.targets.is_empty() {
+        if resp.targets.is_empty() && resp.target_ranges.is_empty() {
             continue;
         }
 
-        let batch_size = resp.targets.len();
+        let batch_size = task_target_count(&resp);
         let task_ports = resp.ports.clone();
         let use_icmp = resp.use_icmp;
         let use_parallel_probes = resp.use_parallel_probes;
@@ -1093,52 +1281,52 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
         ctx.pending_v4.clear();
         ctx.pending_v6.clear();
         ctx.found_targets.clear();
-
-        let (mut prepared_v4, mut prepared_v6, app_targets) =
-            prepare_targets(&ctx, &resp.targets, batch_nonce, strict_icmp_only);
-
-        if ctx.tuning.shuffle_targets {
-            prepared_v4.shuffle(&mut rand::thread_rng());
-            prepared_v6.shuffle(&mut rand::thread_rng());
-        }
-
-        let ctx_clone = ctx.clone();
-        let burst_ports = task_ports.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || {
-            send_multi_protocol_burst(
-                &ctx_clone,
-                &prepared_v4,
-                &prepared_v6,
-                &burst_ports,
-                use_icmp,
-                strict_icmp_only,
-            )
-        })
-        .await
-        .unwrap()
-        {
-            eprintln!("❌ [Engine] Burst Error: {}", e);
-        }
-
-        if ctx.tuning.enable_app_connect_fallback && use_parallel_probes {
-            run_app_connect_fallback(ctx.clone(), app_targets, task_ports).await;
-        }
-
-        let settle_start = std::time::Instant::now();
-        let mut last_change = settle_start;
-        let mut last_alive = ctx.found_targets.len();
+        let mut chunk_cursor = TaskChunkCursor::default();
         loop {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let now_alive = ctx.found_targets.len();
-            if now_alive != last_alive {
-                last_alive = now_alive;
-                last_change = std::time::Instant::now();
-            }
-            if last_change.elapsed() >= Duration::from_millis(ctx.tuning.result_settle_idle_ms)
-                || settle_start.elapsed() >= Duration::from_millis(ctx.tuning.scan_timeout_ms)
-            {
+            let chunk_targets = collect_next_target_chunk(
+                &resp.targets,
+                &resp.target_ranges,
+                &mut chunk_cursor,
+                ctx.tuning.execution_target_chunk_size,
+            );
+            if chunk_targets.is_empty() {
                 break;
             }
+
+            let (mut prepared_v4, mut prepared_v6, app_targets) =
+                prepare_targets(&ctx, &chunk_targets, &[], batch_nonce, strict_icmp_only);
+
+            if ctx.tuning.shuffle_targets {
+                prepared_v4.shuffle(&mut rand::thread_rng());
+                prepared_v6.shuffle(&mut rand::thread_rng());
+            }
+
+            let ctx_clone = ctx.clone();
+            let burst_ports = task_ports.clone();
+            let burst_v4 = prepared_v4.clone();
+            let burst_v6 = prepared_v6.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                send_multi_protocol_burst(
+                    &ctx_clone,
+                    &burst_v4,
+                    &burst_v6,
+                    &burst_ports,
+                    use_icmp,
+                    strict_icmp_only,
+                )
+            })
+            .await
+            .unwrap()
+            {
+                eprintln!("❌ [Engine] Burst Error: {}", e);
+            }
+
+            if ctx.tuning.enable_app_connect_fallback && use_parallel_probes {
+                run_app_connect_fallback(ctx.clone(), app_targets, task_ports.clone()).await;
+            }
+
+            wait_for_result_settle(&ctx).await;
+            remove_prepared_targets_from_pending(&ctx, &prepared_v4, &prepared_v6);
         }
 
         submit_results(&ctx, batch_id, lease_id, batch_size).await;
@@ -1148,6 +1336,7 @@ async fn run_task_loop(ctx: Arc<EngineContext>) {
 fn prepare_targets(
     ctx: &Arc<EngineContext>,
     targets: &[String],
+    target_ranges: &[TaskTargetRange],
     batch_nonce: u64,
     strict_icmp_only: bool,
 ) -> (
@@ -1155,16 +1344,19 @@ fn prepare_targets(
     Vec<Arc<PendingTargetV6>>,
     Vec<AppConnectTarget>,
 ) {
-    let mut prepared_v4 = Vec::with_capacity(targets.len());
-    let mut prepared_v6 = Vec::with_capacity(targets.len());
+    let total_targets = targets
+        .len()
+        .saturating_add(task_target_range_count(target_ranges));
+    let mut prepared_v4 = Vec::with_capacity(total_targets);
+    let mut prepared_v6 = Vec::with_capacity(total_targets);
     let mut app_targets = if ctx.tuning.enable_app_connect_fallback {
-        Vec::with_capacity(targets.len())
+        Vec::with_capacity(total_targets)
     } else {
         Vec::new()
     };
 
-    for ip_text in targets {
-        let ip_arc: Arc<str> = Arc::from(ip_text.as_str());
+    let mut visit_target = |ip_text: &str| {
+        let ip_arc: Arc<str> = Arc::from(ip_text);
         let org = ctx.resolve_org_label(ip_text);
         match IpAddr::from_str(ip_text) {
             Ok(IpAddr::V4(v4)) => {
@@ -1218,6 +1410,49 @@ fn prepare_targets(
                 }
             }
             Err(_) => {}
+        }
+    };
+
+    for ip_text in targets {
+        visit_target(ip_text);
+    }
+
+    for range in target_ranges {
+        match (
+            range.start.parse::<Ipv4Addr>(),
+            range.end.parse::<Ipv4Addr>(),
+            range.start.parse::<Ipv6Addr>(),
+            range.end.parse::<Ipv6Addr>(),
+        ) {
+            (Ok(start), Ok(end), _, _) => {
+                let (start, end) = if u32::from(start) <= u32::from(end) {
+                    (u32::from(start), u32::from(end))
+                } else {
+                    (u32::from(end), u32::from(start))
+                };
+                for value in start..=end {
+                    let ip = Ipv4Addr::from(value);
+                    let ip_text = ip.to_string();
+                    visit_target(ip_text.as_str());
+                }
+            }
+            (_, _, Ok(start), Ok(end)) => {
+                let (start, end) = if u128::from(start) <= u128::from(end) {
+                    (u128::from(start), u128::from(end))
+                } else {
+                    (u128::from(end), u128::from(start))
+                };
+                let mut current = start;
+                loop {
+                    let ip_text = Ipv6Addr::from(current).to_string();
+                    visit_target(ip_text.as_str());
+                    if current == end {
+                        break;
+                    }
+                    current = current.saturating_add(1);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1463,6 +1698,11 @@ fn send_ipv4_burst_chunk(
     let mut udp_buf = [0u8; 128];
     let mut icmp_buf = [0u8; 32];
     let custom_tcp_ports = !task_ports.is_empty();
+    let udp_ports = if custom_tcp_ports {
+        custom_udp_probe_ports(task_ports)
+    } else {
+        vec![53, 443]
+    };
     let tcp_ports = if custom_tcp_ports {
         task_ports
     } else {
@@ -1505,26 +1745,16 @@ fn send_ipv4_burst_chunk(
                 let _ = senders.tx_tcp.send_to(tcp_pkt, ip_addr);
             }
 
-            if !custom_tcp_ports {
-                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp53);
-                let len = PacketFactory::build_udp(
-                    &mut udp_buf,
-                    target.ticket.udp53_src,
-                    53,
-                    dns_payload,
-                );
-                let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
-                let chk = pnet::packet::udp::ipv4_checksum(
-                    &udp_pkt.to_immutable(),
-                    &local_ip,
-                    &target.ip,
-                );
-                udp_pkt.set_checksum(chk);
-                let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
-
-                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp443);
-                let len =
-                    PacketFactory::build_udp(&mut udp_buf, target.ticket.udp443_src, 443, &[]);
+            for &udp_port in &udp_ports {
+                let (src_port, payload, kind) = match udp_port {
+                    53 => (target.ticket.udp53_src, dns_payload, Some(ProbeKind::Udp53)),
+                    443 => (target.ticket.udp443_src, &[][..], Some(ProbeKind::Udp443)),
+                    _ => continue,
+                };
+                if let Some(kind) = kind {
+                    ctx.mark_probe_attempt(target.org.as_ref(), kind);
+                }
+                let len = PacketFactory::build_udp(&mut udp_buf, src_port, udp_port, payload);
                 let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
                 let chk = pnet::packet::udp::ipv4_checksum(
                     &udp_pkt.to_immutable(),
@@ -1543,8 +1773,7 @@ fn send_ipv4_burst_chunk(
                 0
             }
         } else {
-            (tcp_ports.len() + if use_icmp { 1 } else { 0 } + if custom_tcp_ports { 0 } else { 2 })
-                as u64
+            (tcp_ports.len() + udp_ports.len() + if use_icmp { 1 } else { 0 }) as u64
         };
     }
 
@@ -1568,6 +1797,11 @@ fn send_ipv6_burst_chunk(
     let mut udp_buf = [0u8; 128];
     let mut icmp_buf = [0u8; 32];
     let custom_tcp_ports = !task_ports.is_empty();
+    let udp_ports = if custom_tcp_ports {
+        custom_udp_probe_ports(task_ports)
+    } else {
+        vec![53, 443]
+    };
     let tcp_ports = if custom_tcp_ports {
         task_ports
     } else {
@@ -1613,26 +1847,16 @@ fn send_ipv6_burst_chunk(
                 let _ = senders.tx_tcp.send_to(tcp_pkt, ip_addr);
             }
 
-            if !custom_tcp_ports {
-                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp53);
-                let len = PacketFactory::build_udp(
-                    &mut udp_buf,
-                    target.ticket.udp53_src,
-                    53,
-                    dns_payload,
-                );
-                let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
-                let chk = pnet::packet::udp::ipv6_checksum(
-                    &udp_pkt.to_immutable(),
-                    &local_ip,
-                    &target.ip,
-                );
-                udp_pkt.set_checksum(chk);
-                let _ = senders.tx_udp.send_to(udp_pkt, ip_addr);
-
-                ctx.mark_probe_attempt(target.org.as_ref(), ProbeKind::Udp443);
-                let len =
-                    PacketFactory::build_udp(&mut udp_buf, target.ticket.udp443_src, 443, &[]);
+            for &udp_port in &udp_ports {
+                let (src_port, payload, kind) = match udp_port {
+                    53 => (target.ticket.udp53_src, dns_payload, Some(ProbeKind::Udp53)),
+                    443 => (target.ticket.udp443_src, &[][..], Some(ProbeKind::Udp443)),
+                    _ => continue,
+                };
+                if let Some(kind) = kind {
+                    ctx.mark_probe_attempt(target.org.as_ref(), kind);
+                }
+                let len = PacketFactory::build_udp(&mut udp_buf, src_port, udp_port, payload);
                 let mut udp_pkt = MutableUdpPacket::new(&mut udp_buf[..len]).unwrap();
                 let chk = pnet::packet::udp::ipv6_checksum(
                     &udp_pkt.to_immutable(),
@@ -1651,8 +1875,7 @@ fn send_ipv6_burst_chunk(
                 0
             }
         } else {
-            (tcp_ports.len() + if use_icmp { 1 } else { 0 } + if custom_tcp_ports { 0 } else { 2 })
-                as u64
+            (tcp_ports.len() + udp_ports.len() + if use_icmp { 1 } else { 0 }) as u64
         };
     }
 

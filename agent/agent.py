@@ -428,6 +428,27 @@ def _parse_parallel_probes_mode(mode: str | None) -> tuple[bool | None, str | No
     return _parse_toggle_mode("parallel_probes", mode)
 
 
+def _normalize_scan_protocol_modes(
+    *,
+    scan_ports: list[int],
+    use_icmp: bool | None,
+    use_parallel_probes: bool | None,
+) -> tuple[bool | None, bool | None, str | None]:
+    # Agent 侧把“显式 ICMP 扫描 + 未声明并行探测”解释为纯 ICMP，
+    # 避免仅靠提示词约束时仍落到 scanner 的默认并行语义。
+    if use_parallel_probes is None and use_icmp is True and not scan_ports:
+        use_parallel_probes = False
+
+    if scan_ports and use_parallel_probes is False:
+        return (
+            use_icmp,
+            use_parallel_probes,
+            "指定 ports 时不能关闭 parallel_probes；若要只用 ICMP，请去掉 ports。",
+        )
+
+    return use_icmp, use_parallel_probes, None
+
+
 def _limit_seed_inputs(seeds: list[str], seed_limit: int) -> tuple[list[str], int]:
     deduped = list(dict.fromkeys(seeds))
     if seed_limit < 0:
@@ -1992,9 +2013,9 @@ def submit_scan(
         "IP 地址列表（IPv4/IPv6，每行一个，支持混入 CIDR 网段或 start-end 范围），或传入 '文件:<绝对路径>'"
     ],
     cidr_budget: Annotated[int, "兼容保留参数；当前 CIDR/range 将原样提交给 scanner 流式扫描，不再做本地采样限制"] = 0,
-    ports: Annotated[str, "可选：要扫描的 TCP 端口列表，支持 80,443,8080-8082 这种格式；指定后只探测这些 TCP 端口，留空则使用默认端口策略"] = "",
-    icmp: Annotated[str, "ICMP 探测策略：auto / on / off，默认 auto"] = "auto",
-    parallel_probes: Annotated[str, "并行端口探测策略：auto / on / off，默认 auto；on 时允许 ICMP 与 TCP/UDP 并行"] = "auto",
+    ports: Annotated[str, "可选：要扫描的端口列表，支持 80,443,8080-8082；指定后按端口做 TCP 探测，其中 53/443 还会补发对应 UDP 探测，留空则使用默认端口策略"] = "",
+    icmp: Annotated[str, "ICMP 探测策略：auto / on / off，默认 auto；auto 当前等价于启用"] = "auto",
+    parallel_probes: Annotated[str, "并行端口探测策略：auto / on / off，默认 auto；auto 当前等价于启用，允许 ICMP 与 TCP/UDP 并行"] = "auto",
 ) -> str:
     """
     将 IPv4/IPv6 地址列表提交给 gravity-scanner Master 进行扫描。
@@ -2016,6 +2037,13 @@ def submit_scan(
     use_parallel_probes, parallel_err = _parse_parallel_probes_mode(parallel_probes)
     if parallel_err:
         return parallel_err
+    use_icmp, use_parallel_probes, mode_err = _normalize_scan_protocol_modes(
+        scan_ports=scan_ports,
+        use_icmp=use_icmp,
+        use_parallel_probes=use_parallel_probes,
+    )
+    if mode_err:
+        return mode_err
     if cidr_budget < 0:
         return "cidr_budget 必须 >= 0。"
 
@@ -2540,9 +2568,9 @@ def submit_scan_prefix(
         int,
         "兼容保留参数；当前 CIDR 将原样提交给 scanner 流式扫描，不再做本地采样限制"
     ] = 0,
-    ports: Annotated[str, "可选：要扫描的 TCP 端口列表，支持 80,443,8080-8082；指定后只探测这些 TCP 端口，留空则使用默认端口策略"] = "",
-    icmp: Annotated[str, "ICMP 探测策略：auto / on / off，默认 auto"] = "auto",
-    parallel_probes: Annotated[str, "并行端口探测策略：auto / on / off，默认 auto；on 时允许 ICMP 与 TCP/UDP 并行"] = "auto",
+    ports: Annotated[str, "可选：要扫描的端口列表，支持 80,443,8080-8082；指定后按端口做 TCP 探测，其中 53/443 还会补发对应 UDP 探测，留空则使用默认端口策略"] = "",
+    icmp: Annotated[str, "ICMP 探测策略：auto / on / off，默认 auto；auto 当前等价于启用"] = "auto",
+    parallel_probes: Annotated[str, "并行端口探测策略：auto / on / off，默认 auto；auto 当前等价于启用，允许 ICMP 与 TCP/UDP 并行"] = "auto",
 ) -> str:
     """
     将一个或多个 IPv4/IPv6 CIDR 网段展开为目标地址并提交给 gravity-scanner 扫描。
@@ -2561,6 +2589,13 @@ def submit_scan_prefix(
     use_parallel_probes, parallel_err = _parse_parallel_probes_mode(parallel_probes)
     if parallel_err:
         return parallel_err
+    use_icmp, use_parallel_probes, mode_err = _normalize_scan_protocol_modes(
+        scan_ports=scan_ports,
+        use_icmp=use_icmp,
+        use_parallel_probes=use_parallel_probes,
+    )
+    if mode_err:
+        return mode_err
     if budget < 0:
         return "budget 必须 >= 0。"
 
@@ -2587,6 +2622,8 @@ def submit_scan_prefix(
         return "所有前缀展开后无有效地址，请检查输入。\n" + "\n".join(notes)
 
     notes.insert(0, f"保留 {len(all_prefixes):,} 条 CIDR 原样提交，交由 gravity-scanner 流式扩展扫描")
+    if "0.0.0.0/0" in all_prefixes:
+        notes.insert(1, "对 0.0.0.0/0，scanner 会自动跳过共享 special-use / private IPv4 地址段")
 
     tmp_path = _make_temp_submission_file("submit_prefix", all_prefixes)
     file_path = str(tmp_path)
@@ -2880,7 +2917,7 @@ SYSTEM_PROMPT = """你是一个专业的网络情报助手，名叫 GravityAgent
 - predict_org_candidates_6sense: 使用官方 6Sense 全流程直接生成候选 IPv6 地址
 - predict_candidates_from_file: 对本地种子文件直接做候选地址生成
 - submit_scan          : 提交 IPv4/IPv6 地址列表（支持逐行裸 IP、CIDR 网段、混合或文件路径）
-- submit_scan_prefix   : 专门用于提交一个或多个 IPv4/IPv6 CIDR 网段进行扫描，支持自定义采样预算
+- submit_scan_prefix   : 专门用于提交一个或多个 IPv4/IPv6 CIDR 网段进行扫描，CIDR 将原样提交给 scanner 流式推进
 - get_batch_status     : 查询扫描批次的当前进度
 - get_alive_ips        : 获取某批次扫描到的存活 IP 列表
 - start_dns_server_discovery : 启动 IPv4 DNS 服务器自动发现流程，并做 PTR/AAAA/IPv6 DNS 双栈判定
@@ -2891,8 +2928,11 @@ SYSTEM_PROMPT = """你是一个专业的网络情报助手，名叫 GravityAgent
 交互原则：
 1. 当用户询问某组织的存活地址时，优先调用 query_org_alive_ips 从 scanner 数据库直接查询。
 2. 当用户提供 CIDR 网段（含 '/' 的字符串）要求扫描时，调用 submit_scan_prefix；若用户提供混合输入则调用 submit_scan。
-2.1 当用户明确要求扫描指定端口时，必须把端口列表通过 submit_scan / submit_scan_prefix 的 ports 参数传入。
-2.2 当用户要求“探测 IPv4 DNS 服务器 / 找双栈 DNS / 判断 DNS 服务器单双栈”时，优先调用 start_dns_server_discovery，
+2.1 当用户明确要求“用 ICMP 扫描 / ICMP 扫描 / 使用 ICMP 协议扫描 / 仅 ICMP / 只用 ICMP”时，
+    默认解释为「只用 ICMP 扫描」：必须传 icmp=on 且 parallel_probes=off。
+    只有当用户明确要求“并行探测 / 同时探测端口 / ICMP + TCP/UDP / 不仅 ICMP”时，才允许把 parallel_probes 设为 on。
+2.2 当用户明确要求扫描指定端口时，必须把端口列表通过 submit_scan / submit_scan_prefix 的 ports 参数传入。
+2.3 当用户要求“探测 IPv4 DNS 服务器 / 找双栈 DNS / 判断 DNS 服务器单双栈”时，优先调用 start_dns_server_discovery，
     然后根据需要调用 get_dns_server_discovery_status / get_dns_server_discovery_results。
 3. 当用户要求“模式挖掘/聚类地址规律”时，默认调用 mine_org_patterns_6graph；
    若用户明确要求 6Forest，则调用 mine_org_patterns_6forest；
@@ -2905,7 +2945,7 @@ SYSTEM_PROMPT = """你是一个专业的网络情报助手，名叫 GravityAgent
 6. 当用户明确要求“操作系统识别 / OS 识别 / OS 指纹 / 识别操作系统”时，调用 identify_operating_systems。
 7. 当用户要求“设备识别 / 服务探测 / banner / 指纹识别 / 识别开放端口”时，调用 identify_devices_and_services。
 8. 对所有地址预测任务，生成候选地址后要自动提交到 gravity-scanner 扫描，并返回候选结果、候选文件路径（如有）以及扫描 batch_id。
-9. 提交大网段前，先告知用户将采样多少个目标地址，再执行提交。
+9. 提交大网段前，先告知用户将按 scanner 的流式网段扫描方式执行，以及是否会应用特殊地址过滤，再执行提交。
 10. 展示大数字时使用千位分隔符，地址列表超过 20 条时先给摘要并提示可保存文件。
 11. ⚠️ 重要：当用户要求获取「完整」或「全量」地址列表时，必须以 save_file=True 调用工具，
    工具会自动将完整列表保存到文件并返回文件路径，切勿将海量 IP 列表直接输出到对话中。
@@ -2973,7 +3013,7 @@ def build_agent():
 BANNER = """\033[96m
 ╔══════════════════════════════════════════════════════════╗
 ║    GravityAgent — IPv6 Intel + Dual-Stack Scanner        ║
-║       LangGraph ReAct + GPT-4o  |  gravity-scanner       ║
+║       LangGraph ReAct + LLM  |  gravity-scanner          ║
 ╚══════════════════════════════════════════════════════════╝
 \033[0m输入 \033[93mq\033[0m 或 \033[93mexit\033[0m 退出。\n"""
 

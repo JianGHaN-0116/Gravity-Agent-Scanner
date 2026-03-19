@@ -18,6 +18,7 @@ try:
         iter_ip_chunk_bounds,
         parse_network,
     )
+    from dns_server_find.special_use import merged_excluded_ranges
 except ModuleNotFoundError:
     SCRIPT_DIR = Path(__file__).resolve().parent
     PARENT_DIR = SCRIPT_DIR.parent
@@ -28,38 +29,7 @@ except ModuleNotFoundError:
         iter_ip_chunk_bounds,
         parse_network,
     )
-
-RFC1918_NETWORKS = (
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("172.16.0.0/12"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
-    ipaddress.IPv4Network("127.0.0.0/8"),
-    ipaddress.IPv4Network("0.0.0.0/8"),
-    ipaddress.IPv4Network("169.254.0.0/16"),
-)
-
-SPECIAL_USE_NETWORKS = (
-    ipaddress.IPv4Network("100.64.0.0/10"),
-    ipaddress.IPv4Network("192.0.0.0/24"),
-    ipaddress.IPv4Network("192.0.2.0/24"),
-    ipaddress.IPv4Network("198.18.0.0/15"),
-    ipaddress.IPv4Network("198.51.100.0/24"),
-    ipaddress.IPv4Network("203.0.113.0/24"),
-    ipaddress.IPv4Network("224.0.0.0/4"),
-    ipaddress.IPv4Network("240.0.0.0/4"),
-)
-
-RFC4193_NETWORKS = (
-    ipaddress.IPv6Network("fc00::/7"),
-)
-
-SPECIAL_USE_V6_NETWORKS = (
-    ipaddress.IPv6Network("::/128"),
-    ipaddress.IPv6Network("::1/128"),
-    ipaddress.IPv6Network("fe80::/10"),
-    ipaddress.IPv6Network("ff00::/8"),
-    ipaddress.IPv6Network("2001:db8::/32"),
-)
+    from dns_server_find.special_use import merged_excluded_ranges
 
 
 def parse_args() -> argparse.Namespace:
@@ -134,52 +104,6 @@ def parse_args() -> argparse.Namespace:
         help="Number of worker threads used to format chunks. Default: 1.",
     )
     return parser.parse_args()
-
-
-def intersect_range(
-    network: ipaddress._BaseNetwork, root: ipaddress._BaseNetwork
-) -> tuple[int, int] | None:
-    if network.version != root.version:
-        return None
-    start = max(int(network.network_address), int(root.network_address))
-    end = min(int(network.broadcast_address), int(root.broadcast_address))
-    if start > end:
-        return None
-    return start, end
-
-
-def merged_excluded_ranges(
-    root: ipaddress.IPv4Network | ipaddress.IPv6Network,
-    *,
-    exclude_private: bool,
-    exclude_special_use: bool,
-) -> list[tuple[int, int]]:
-    excluded: list[tuple[int, int]] = []
-    if exclude_private:
-        private_networks = RFC1918_NETWORKS if root.version == 4 else RFC4193_NETWORKS
-        for network in private_networks:
-            hit = intersect_range(network, root)
-            if hit is not None:
-                excluded.append(hit)
-    if exclude_special_use:
-        special_networks = SPECIAL_USE_NETWORKS if root.version == 4 else SPECIAL_USE_V6_NETWORKS
-        for network in special_networks:
-            hit = intersect_range(network, root)
-            if hit is not None:
-                excluded.append(hit)
-
-    if not excluded:
-        return []
-
-    excluded.sort()
-    merged: list[tuple[int, int]] = [excluded[0]]
-    for start, end in excluded[1:]:
-        last_start, last_end = merged[-1]
-        if start <= last_end + 1:
-            merged[-1] = (last_start, max(last_end, end))
-        else:
-            merged.append((start, end))
-    return merged
 
 
 def iter_ipv4_addresses(
