@@ -443,7 +443,7 @@ def _get_batch_info(bid: str, cfg: dict|None=None) -> dict|None:
         except: pass
     return None
 
-_FILE_PATH_RE = re.compile(r"(/[\w/.\-]+\.(?:txt|csv|json|list))")
+_FILE_PATH_RE = re.compile(r"(/[\w/.\-]+\.(?:txt|csv|json|list|md))")
 _UUID_RE = re.compile(
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.IGNORECASE,
