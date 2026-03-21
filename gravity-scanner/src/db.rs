@@ -8,6 +8,7 @@ use sqlx::{QueryBuilder, Row};
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 const DEFAULT_DB_WRITE_CHUNK_SIZE: usize = 4_600;
 const MAX_DB_WRITE_CHUNK_SIZE: usize = 4_600;
 const IPV6_CURSOR_DONE: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+const DEFAULT_BATCH_DB_DIR: &str = "/home/mlnba4090/final/data";
 
 fn save_result_org_enabled() -> bool {
     env::var("GRAVITY_SAVE_RESULT_ORG")
@@ -37,6 +39,15 @@ fn db_write_chunk_size() -> usize {
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_DB_WRITE_CHUNK_SIZE)
         .clamp(64, MAX_DB_WRITE_CHUNK_SIZE)
+}
+
+fn batch_db_dir() -> PathBuf {
+    env::var("GRAVITY_BATCH_DB_DIR")
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BATCH_DB_DIR))
 }
 
 fn alive_reason_priority(reason: &str) -> u8 {
@@ -140,7 +151,9 @@ pub struct Database {
 
 impl Database {
     pub async fn new(master_db_url: &str) -> Self {
-        let _ = fs::create_dir_all("/home/mlnba4090/final/data").await;
+        fs::create_dir_all(batch_db_dir())
+            .await
+            .expect("Failed to create batch SQLite directory");
         if !(master_db_url.starts_with("postgres://") || master_db_url.starts_with("postgresql://"))
         {
             panic!("Master database must be PostgreSQL. Use a postgres:// or postgresql:// URL.");
@@ -297,8 +310,10 @@ impl Database {
             return Ok(pool.clone());
         }
 
-        let db_path = format!("/home/mlnba4090/final/data/batch_{}.db", batch_id);
-        let url = format!("sqlite:{}", db_path);
+        let batch_dir = batch_db_dir();
+        fs::create_dir_all(&batch_dir).await.map_err(sqlx::Error::Io)?;
+        let db_path = batch_dir.join(format!("batch_{}.db", batch_id));
+        let url = format!("sqlite:{}", db_path.display());
 
         let options = SqliteConnectOptions::from_str(&url)
             .map_err(|e| sqlx::Error::Configuration(e.into()))?
@@ -1602,6 +1617,38 @@ impl Database {
                 .bind(batch_id)
                 .fetch_all(&pool)
                 .await?;
+        Ok(host_rows)
+    }
+
+    pub async fn get_scan_results_since(
+        &self,
+        batch_id: &str,
+        since_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ScanResult>, sqlx::Error> {
+        let pool = self.get_batch_pool(batch_id).await?;
+        // 先查 service_observations
+        let service_rows = sqlx::query_as::<_, ScanResult>(
+            "SELECT * FROM service_observations WHERE batch_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+        )
+        .bind(batch_id)
+        .bind(since_id)
+        .bind(limit as i64)
+        .fetch_all(&pool)
+        .await?;
+        if !service_rows.is_empty() {
+            return Ok(service_rows);
+        }
+
+        // 兼容旧批次：查 scan_results
+        let host_rows = sqlx::query_as::<_, ScanResult>(
+            "SELECT * FROM scan_results WHERE batch_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+        )
+        .bind(batch_id)
+        .bind(since_id)
+        .bind(limit as i64)
+        .fetch_all(&pool)
+        .await?;
         Ok(host_rows)
     }
 

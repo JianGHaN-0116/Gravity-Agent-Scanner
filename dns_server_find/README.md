@@ -5,10 +5,11 @@
 `dns_server_find` 提供一条独立于 `gravity-scanner` 批次库的自动化流水线，用于：
 
 1. 把 IPv4 前缀切分成多个 `gravity-scanner` 批次扫描。
-2. 从扫描结果中提取 `port=53` 的 IPv4 DNS 服务器。
-3. 对 IPv4 地址做 PTR 反查，获取对应主机名。
-4. 对主机名做 AAAA 解析，得到候选 IPv6 地址。
-5. 直接向 IPv6:53 发送 DNS 请求，判定该服务器是否可视为 `dual_stack` / `single_stack` / `unknown`。
+2. 先探测 `53/tcp` 或 `53/udp` 是否命中，再从扫描结果中提取 `port=53` 的 IPv4 DNS 候选。
+3. 对 IPv4 候选直接发起 DNS Query，只有确认有 DNS 响应才继续。
+4. 对已确认的 IPv4 地址做 PTR 反查，获取对应主机名。
+5. 对主机名做 AAAA 解析，得到候选 IPv6 地址。
+6. 对候选 IPv6 直接发送 DNS Query，判定该服务器是否可视为 `dual_stack` / `single_stack` / `unknown`。
 
 当前提交策略是流式的：
 
@@ -54,9 +55,9 @@
 
 ## 判定规则
 
-- `dual_stack`: IPv4 DNS 存活，且至少一个 AAAA 对应 IPv6 能成功响应 DNS 请求
-- `single_stack`: PTR/AAAA 路径可走通，但未发现可工作的 IPv6 DNS 服务，或明确没有 AAAA
-- `unknown`: PTR 无法确认，或 AAAA 查询失败导致无法可靠判定
+- `dual_stack`: `53/tcp` 或 `53/udp` 命中后，IPv4 DNS Query 成功，且至少一个 AAAA 对应 IPv6 能成功响应 DNS Query
+- `single_stack`: IPv4 DNS Query 成功，PTR/AAAA 路径可走通，但未发现可工作的 IPv6 DNS 服务，或明确没有 AAAA
+- `unknown`: IPv4 的 PTR 无法确认，或 AAAA 查询失败导致无法可靠判定
 
 ## IP 展开脚本
 

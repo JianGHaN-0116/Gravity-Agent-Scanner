@@ -17,25 +17,24 @@ from typing import Any
 import httpx
 
 from dns_server_find.cidr_utils import address_from_int, iter_ipv4_chunk_bounds
-from dns_server_find.special_use import (
-    is_full_ipv4_space,
-    iter_ipv4_public_chunk_bounds,
-)
 
 MODULE_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = MODULE_DIR / "runtime"
 DB_PATH = MODULE_DIR / "dns_server_find.db"
 
 DEFAULT_SCANNER_API = os.getenv("SCANNER_API", "http://127.0.0.1:3000")
-DEFAULT_SCANNER_USER = os.getenv(
-    "SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin")
-)
+DEFAULT_SCANNER_USER = os.getenv("SCANNER_USER", os.getenv("SCANNER_USERNAME", "admin"))
 DEFAULT_SCANNER_PASSWORD = os.getenv("SCANNER_PASSWORD", "admin123")
 DEFAULT_PREFIXES = ["0.0.0.0/0"]
 DEFAULT_BATCH_SIZE = 1_000_000
 DEFAULT_INFLIGHT_LIMIT = 0
 DEFAULT_POLL_INTERVAL_SEC = 2.0
 DNS_QUERY_TIMEOUT_SEC = 2.5
+
+# 流式模式：每次从scanner获取的新结果数量
+STREAM_FETCH_LIMIT = 500
+# 流式模式：轮询间隔（秒）
+STREAM_POLL_INTERVAL_SEC = 1.0
 
 
 @dataclass
@@ -79,6 +78,11 @@ def _write_ipv4_range_submission(file_path: Path, start_int: int, end_int: int) 
     return (end_int - start_int) + 1
 
 
+def _write_prefix_submission(file_path: Path, prefix: str) -> None:
+    with file_path.open("w", encoding="utf-8") as handle:
+        handle.write(f"{prefix}\n")
+
+
 def _normalize_prefixes(prefixes: list[str] | None) -> list[str]:
     items = prefixes or DEFAULT_PREFIXES
     normalized: list[str] = []
@@ -115,10 +119,27 @@ def _sqlite_row_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def _build_dns_query() -> tuple[int, bytes]:
+def _build_dns_query(domain: str = "google.com") -> tuple[int, bytes]:
+    """构建DNS查询包，使用有效的域名查询"""
     txid = random.randint(0, 0xFFFF)
-    header = struct.pack("!HHHHHH", txid, 0x0000, 1, 0, 0, 0)
-    question = b"\x00" + struct.pack("!HH", 2, 1)
+    
+    # 构建域名查询: www.google.com -> 3www6google3com
+    if domain:
+        # 简化处理：将域名转换为DNS格式
+        parts = domain.split('.')
+        encoded = b''
+        for part in parts:
+            if part:
+                encoded += bytes([len(part)]) + part.encode('ascii')
+        encoded += b'\x00'  # 根域名终止符
+    else:
+        encoded = b'\x00'  # 空查询
+    
+    # DNS Header: TXID, Flags(标准查询), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    # Question Section: 编码的域名 + QTYPE(A=1) + QCLASS(IN=1)
+    question = encoded + struct.pack("!HH", 1, 1)
+    
     return txid, header + question
 
 
@@ -251,8 +272,15 @@ class DnsDiscoveryManager:
         self._lock = threading.Lock()
         self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._stream_worker_threads: dict[str, threading.Thread] = {}
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self._ensure_db_file()
         self._init_db()
+
+    def _ensure_db_file(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.db_path.exists():
+            self.db_path.touch()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
@@ -305,6 +333,7 @@ class DnsDiscoveryManager:
                     target_count INTEGER NOT NULL,
                     scanner_status TEXT NOT NULL DEFAULT 'submitted',
                     processed INTEGER NOT NULL DEFAULT 0,
+                    last_stream_id INTEGER NOT NULL DEFAULT 0,
                     submitted_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
                     completed_at TEXT,
                     updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
@@ -380,6 +409,7 @@ class DnsDiscoveryManager:
                 "ALTER TABLE dns_ipv4_servers ADD COLUMN ipv4_dns_response_rcode INTEGER",
                 "ALTER TABLE dns_ipv4_servers ADD COLUMN ipv4_dns_latency_ms INTEGER",
                 "ALTER TABLE dns_ipv4_servers ADD COLUMN ipv4_dns_error TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE dns_batches ADD COLUMN last_stream_id INTEGER NOT NULL DEFAULT 0",
             ):
                 try:
                     conn.execute(sql)
@@ -418,6 +448,8 @@ class DnsDiscoveryManager:
             "dns_discovery",
         )
 
+        self._ensure_db_file()
+        self._init_db()
         with self._connect() as conn:
             conn.execute(
                 """
@@ -574,7 +606,17 @@ class DnsDiscoveryManager:
             self._update_run(run_id, status="running", updated_at=_now_text())
             run["status"] = "running"
 
+        # 同步批次状态
         scanner_batches = self._sync_batch_statuses(run)
+        
+        # 启动流式处理线程（如果尚未启动）
+        for batch in scanner_batches:
+            batch_id = str(batch["batch_id"])
+            thread_key = f"{run_id}_{batch_id}"
+            if thread_key not in self._stream_worker_threads or not self._stream_worker_threads[thread_key].is_alive():
+                self._start_stream_worker(run, batch)
+
+        # 处理已完成的批次
         for batch in scanner_batches:
             if batch.get("processed"):
                 continue
@@ -585,13 +627,20 @@ class DnsDiscoveryManager:
                 self._mark_batch_processed(str(batch["batch_id"]), processed=True)
                 self._update_run(
                     run_id,
-                    status="failed",
+                    status="failed" if status_lower == "failed" else run.get("status", "running"),
                     last_error=f"scanner batch {batch['batch_id']} ended with status={status_lower}",
                     updated_at=_now_text(),
                 )
                 self._refresh_metrics(run_id)
                 return
 
+        # 检查是否所有批次都已完成
+        self._refresh_metrics(run_id)
+        refreshed = self.get_run(run_id)
+        if not refreshed:
+            return
+
+        # 生成新批次
         inflight = sum(
             1
             for batch in scanner_batches
@@ -631,11 +680,11 @@ class DnsDiscoveryManager:
             if refreshed is None:
                 return
 
-        self._refresh_metrics(run_id)
         refreshed = self.get_run(run_id)
         if not refreshed:
             return
 
+        # 检查是否整个运行完成
         if (
             refreshed["status"] == "running"
             and refreshed["generation_done"]
@@ -652,6 +701,113 @@ class DnsDiscoveryManager:
                 ).fetchone()
             if int((pending["cnt"] if pending else 0) or 0) == 0:
                 self._update_run(run_id, status="completed", updated_at=_now_text())
+
+    def _start_stream_worker(self, run: dict[str, Any], batch: dict[str, Any]) -> None:
+        """启动流式处理线程，实时处理扫描结果"""
+        run_id = str(run["run_id"])
+        batch_id = str(batch["batch_id"])
+        thread_key = f"{run_id}_{batch_id}"
+        
+        def stream_worker():
+            run_data = dict(run)
+            batch_data = dict(batch)
+            while not self._stop_event.is_set():
+                try:
+                    if not self._stream_process_batch_results(run_data, batch_data):
+                        break
+                except Exception:
+                    pass
+                self._stop_event.wait(STREAM_POLL_INTERVAL_SEC)
+        
+        thread = threading.Thread(
+            target=stream_worker,
+            name=f"dns-stream-worker-{batch_id[:8]}",
+            daemon=True,
+        )
+        self._stream_worker_threads[thread_key] = thread
+        thread.start()
+
+    def _stream_process_batch_results(self, run: dict[str, Any], batch: dict[str, Any]) -> bool:
+        """流式获取并处理扫描结果，返回是否继续"""
+        run_id = str(run["run_id"])
+        batch_id = str(batch["batch_id"])
+        
+        # 获取当前批次状态
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT scanner_status, last_stream_id FROM dns_batches WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            if not row:
+                return False
+            scanner_status = row["scanner_status"]
+            last_stream_id = row["last_stream_id"]
+        
+        # 如果批次已完成，不再轮询
+        if scanner_status.lower() in {"completed", "failed", "stopped"}:
+            return False
+        
+        # 从scanner获取新结果
+        results = self._fetch_batch_results_incremental(
+            scanner_api=str(run["scanner_api"]),
+            scanner_user=str(run["scanner_user"]),
+            scanner_password=str(run["scanner_password"]),
+            batch_id=batch_id,
+            since_id=last_stream_id,
+            limit=STREAM_FETCH_LIMIT,
+        )
+        
+        if not results:
+            return True
+        
+        # 处理新结果
+        processed_count = 0
+        max_id = last_stream_id
+        for item in results:
+            item_id = int(item.get("id") or 0)
+            if item_id > max_id:
+                max_id = item_id
+            
+            # 只处理 port 53 的 IPv4 结果
+            if str(item.get("port") or "") != "53":
+                continue
+            if ":" in str(item.get("ip") or ""):
+                continue
+            
+            ipv4 = str(item.get("ip") or "").strip()
+            if not ipv4:
+                continue
+            
+            # 立即进行DNS查询验证
+            confirm = _dns_test_ipv4_server(ipv4)
+            dns_success = confirm.get("query_status") == "ok"
+            alive_reason = str(item.get("alive_reason") or "")
+            
+            # 只有 DNS query 真正成功才保存
+            # 记录 alive_reason 用于调试分析
+            if dns_success:
+                self._save_dns_server(run_id, batch_id, ipv4, item, confirm)
+                processed_count += 1
+                self._enrich_ipv4_server_async(run_id, batch_id, ipv4)
+                print(f"[DNS] {ipv4}: alive_reason={alive_reason}, "
+                      f"DNS query OK (latency={confirm.get('latency_ms')}ms)")
+            else:
+                # DNS query 失败，不保存。避免误标记
+                print(f"[Skip] {ipv4}: alive_reason={alive_reason}, "
+                      f"DNS query失败: {confirm.get('query_status')}, {confirm.get('error', 'N/A')}")
+        
+        # 更新 last_stream_id
+        if max_id > last_stream_id:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE dns_batches SET last_stream_id = ?, updated_at = ? WHERE batch_id = ?",
+                    (max_id, _now_text(), batch_id),
+                )
+        
+        if processed_count > 0:
+            print(f"[Stream] Batch {batch_id[:8]}: 发现 {processed_count} 个新DNS服务器, 总ID={max_id}")
+        
+        return True
 
     def _get_run_row(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -713,26 +869,34 @@ class DnsDiscoveryManager:
             network = ipaddress.ip_network(prefix, strict=False)
             start_int = int(network.network_address)
             end_int = int(network.broadcast_address)
+            if (
+                network.version == 4
+                and start_int == 0
+                and end_int == (2**32 - 1)
+            ):
+                return GeneratedChunk(
+                    prefix=prefix,
+                    batch_seq=1,
+                    start_int=start_int,
+                    end_int=end_int,
+                    start_ip=str(address_from_int(start_int, 4)),
+                    end_ip=str(address_from_int(end_int, 4)),
+                    target_count=(end_int - start_int) + 1,
+                    next_prefix_index=prefix_index + 1,
+                    next_ip_int=0,
+                    generation_done=(prefix_index + 1) >= len(prefixes),
+                )
             cursor = max(next_ip_int, start_int)
             if cursor > end_int:
                 prefix_index += 1
                 next_ip_int = 0
                 continue
 
-            bounds_iter = (
-                iter_ipv4_public_chunk_bounds(
-                    network,
-                    chunk_size=batch_size,
-                    start_int=cursor,
-                    end_int=end_int,
-                )
-                if is_full_ipv4_space(network)
-                else iter_ipv4_chunk_bounds(
-                    network,
-                    chunk_size=batch_size,
-                    start_int=cursor,
-                    end_int=end_int,
-                )
+            bounds_iter = iter_ipv4_chunk_bounds(
+                network,
+                chunk_size=batch_size,
+                start_int=cursor,
+                end_int=end_int,
             )
             chunk_bounds = next(bounds_iter, None)
             if chunk_bounds is None:
@@ -770,11 +934,20 @@ class DnsDiscoveryManager:
     ) -> tuple[str | None, str | None]:
         batch_name = _format_prefix_batch_name(chunk.prefix, chunk.batch_seq)
         temp_path = RUNTIME_DIR / f"{run_id}_{chunk.batch_seq:06d}_{uuid.uuid4().hex}.txt"
-        written_count = _write_ipv4_range_submission(
-            temp_path, chunk.start_int, chunk.end_int
+        is_full_ipv4_scan = (
+            chunk.start_int == 0
+            and chunk.end_int == (2**32 - 1)
+            and chunk.prefix == "0.0.0.0/0"
         )
+        if is_full_ipv4_scan:
+            _write_prefix_submission(temp_path, chunk.prefix)
+            written_count = chunk.target_count
+        else:
+            written_count = _write_ipv4_range_submission(
+                temp_path, chunk.start_int, chunk.end_int
+            )
         try:
-            batch_id, error = self._submit_batch_file(
+            batch_id, submitted_count, error = self._submit_batch_file(
                 scanner_api=str(run["scanner_api"]),
                 scanner_user=str(run["scanner_user"]),
                 scanner_password=str(run["scanner_password"]),
@@ -789,6 +962,8 @@ class DnsDiscoveryManager:
 
         if not batch_id:
             return None, error or "scanner submit failed"
+        if submitted_count is not None:
+            written_count = submitted_count
 
         with self._connect() as conn:
             conn.execute(
@@ -834,107 +1009,118 @@ class DnsDiscoveryManager:
         return batch_id, None
 
     def _process_completed_batch(self, run: dict[str, Any], batch: dict[str, Any]) -> None:
+        """处理已完成的批次，获取所有剩余结果"""
         run_id = str(run["run_id"])
         batch_id = str(batch["batch_id"])
-        records = self._fetch_batch_results(
-            scanner_api=str(run["scanner_api"]),
-            scanner_user=str(run["scanner_user"]),
-            scanner_password=str(run["scanner_password"]),
-            batch_id=batch_id,
-        )
-        if not isinstance(records, list):
-            self._mark_batch_processed(batch_id, processed=False)
-            return
-
-        dns_ipv4_candidates = [
-            item
-            for item in records
-            if isinstance(item, dict)
-            and str(item.get("port") or "") == "53"
-            and ":" not in str(item.get("ip") or "")
-        ]
-
-        dns_ipv4_rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for item in dns_ipv4_candidates:
-            ipv4 = str(item.get("ip") or "").strip()
-            if not ipv4:
-                continue
-            confirm = _dns_test_ipv4_server(ipv4)
-            if confirm.get("query_status") == "ok":
-                dns_ipv4_rows.append((item, confirm))
-
-        with self._connect() as conn:
-            for item, confirm in dns_ipv4_rows:
+        
+        # 使用流式方式获取所有剩余结果
+        last_stream_id = int(batch.get("last_stream_id") or 0)
+        
+        while True:
+            records = self._fetch_batch_results_incremental(
+                scanner_api=str(run["scanner_api"]),
+                scanner_user=str(run["scanner_user"]),
+                scanner_password=str(run["scanner_password"]),
+                batch_id=batch_id,
+                since_id=last_stream_id,
+                limit=STREAM_FETCH_LIMIT,
+            )
+            
+            if not records:
+                break
+            
+            max_id = last_stream_id
+            for item in records:
+                item_id = int(item.get("id") or 0)
+                if item_id > max_id:
+                    max_id = item_id
+                
+                if str(item.get("port") or "") != "53":
+                    continue
+                if ":" in str(item.get("ip") or ""):
+                    continue
+                
                 ipv4 = str(item.get("ip") or "").strip()
                 if not ipv4:
                     continue
+                
+                confirm = _dns_test_ipv4_server(ipv4)
+                dns_success = confirm.get("query_status") == "ok"
+                
+                if dns_success:
+                    self._save_dns_server(run_id, batch_id, ipv4, item, confirm)
+                    self._enrich_ipv4_server_async(run_id, batch_id, ipv4)
+                else:
+                    print(f"[Skip] {ipv4}: DNS query失败: {confirm.get('query_status')}, "
+                          f"{confirm.get('error', 'N/A')}")
+            
+            if max_id == last_stream_id:
+                break
+            last_stream_id = max_id
+            
+            with self._connect() as conn:
                 conn.execute(
-                    """
-                    INSERT INTO dns_ipv4_servers (
-                        run_id, batch_id, ipv4, probe_port, alive_reason,
-                        ipv4_dns_query_status, ipv4_dns_response_type, ipv4_dns_response_rcode,
-                        ipv4_dns_latency_ms, ipv4_dns_error,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(run_id, ipv4) DO UPDATE SET
-                        batch_id = excluded.batch_id,
-                        probe_port = excluded.probe_port,
-                        alive_reason = excluded.alive_reason,
-                        ipv4_dns_query_status = excluded.ipv4_dns_query_status,
-                        ipv4_dns_response_type = excluded.ipv4_dns_response_type,
-                        ipv4_dns_response_rcode = excluded.ipv4_dns_response_rcode,
-                        ipv4_dns_latency_ms = excluded.ipv4_dns_latency_ms,
-                        ipv4_dns_error = excluded.ipv4_dns_error,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        run_id,
-                        batch_id,
-                        ipv4,
-                        int(item.get("port") or 53),
-                        str(item.get("alive_reason") or "udp"),
-                        str(confirm.get("query_status") or ""),
-                        str(confirm.get("response_type") or ""),
-                        confirm.get("response_rcode"),
-                        confirm.get("latency_ms"),
-                        str(confirm.get("error") or ""),
-                        _now_text(),
-                        _now_text(),
-                    ),
+                    "UPDATE dns_batches SET last_stream_id = ? WHERE batch_id = ?",
+                    (last_stream_id, batch_id),
                 )
+
+        self._mark_batch_processed(batch_id, processed=True)
+
+    def _save_dns_server(
+        self,
+        run_id: str,
+        batch_id: str,
+        ipv4: str,
+        item: dict[str, Any],
+        confirm: dict[str, Any],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO dns_ipv4_servers (
+                    run_id, batch_id, ipv4, probe_port, alive_reason,
+                    ipv4_dns_query_status, ipv4_dns_response_type, ipv4_dns_response_rcode,
+                    ipv4_dns_latency_ms, ipv4_dns_error,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, ipv4) DO UPDATE SET
+                    batch_id = excluded.batch_id,
+                    probe_port = excluded.probe_port,
+                    alive_reason = excluded.alive_reason,
+                    ipv4_dns_query_status = excluded.ipv4_dns_query_status,
+                    ipv4_dns_response_type = excluded.ipv4_dns_response_type,
+                    ipv4_dns_response_rcode = excluded.ipv4_dns_response_rcode,
+                    ipv4_dns_latency_ms = excluded.ipv4_dns_latency_ms,
+                    ipv4_dns_error = excluded.ipv4_dns_error,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    run_id,
+                    batch_id,
+                    ipv4,
+                    int(item.get("port") or 53),
+                    str(item.get("alive_reason") or "udp"),
+                    str(confirm.get("query_status") or ""),
+                    str(confirm.get("response_type") or ""),
+                    confirm.get("response_rcode"),
+                    confirm.get("latency_ms"),
+                    str(confirm.get("error") or ""),
+                    _now_text(),
+                    _now_text(),
+                ),
+            )
             conn.commit()
 
-        for item, _confirm in dns_ipv4_rows:
-            ipv4 = str(item.get("ip") or "").strip()
-            if ipv4:
+    def _enrich_ipv4_server_async(self, run_id: str, batch_id: str, ipv4: str) -> None:
+        """异步进行PTR和IPv6处理"""
+        def enrich_worker():
+            try:
                 self._enrich_ipv4_server(run_id, batch_id, ipv4)
-
-        with self._connect() as conn:
-            target_count_row = conn.execute(
-                "SELECT target_count FROM dns_batches WHERE batch_id = ?",
-                (batch_id,),
-            ).fetchone()
-            processed_targets = int(
-                (target_count_row["target_count"] if target_count_row else 0) or 0
-            )
-            conn.execute(
-                """
-                UPDATE dns_batches
-                SET processed = 1, updated_at = ?
-                WHERE batch_id = ?
-                """,
-                (_now_text(), batch_id),
-            )
-            conn.execute(
-                """
-                UPDATE dns_runs
-                SET processed_targets = processed_targets + ?,
-                    updated_at = ?
-                WHERE run_id = ?
-                """,
-                (processed_targets, _now_text(), run_id),
-            )
-        self._refresh_metrics(run_id)
+            except Exception:
+                pass
+        
+        thread = threading.Thread(target=enrich_worker, daemon=True)
+        thread.start()
 
     def _enrich_ipv4_server(self, run_id: str, batch_id: str, ipv4: str) -> None:
         ptr_status, hostnames, ptr_error = _resolve_ptr(ipv4)
@@ -1105,6 +1291,16 @@ class DnsDiscoveryManager:
                 "UPDATE dns_batches SET processed = ?, updated_at = ? WHERE batch_id = ?",
                 (1 if processed else 0, _now_text(), batch_id),
             )
+        self._refresh_metrics_for_batch(batch_id)
+
+    def _refresh_metrics_for_batch(self, batch_id: str) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT run_id FROM dns_batches WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            if row:
+                self._refresh_metrics(row["run_id"])
 
     def _refresh_metrics(self, run_id: str) -> None:
         with self._connect() as conn:
@@ -1219,6 +1415,32 @@ class DnsDiscoveryManager:
         except Exception:
             return None
 
+    def _fetch_batch_results_incremental(
+        self,
+        *,
+        scanner_api: str,
+        scanner_user: str,
+        scanner_password: str,
+        batch_id: str,
+        since_id: int = 0,
+        limit: int = STREAM_FETCH_LIMIT,
+    ) -> list[dict[str, Any]]:
+        """增量获取扫描结果"""
+        try:
+            with httpx.Client(timeout=20.0, trust_env=False) as client:
+                resp = client.get(
+                    f"{scanner_api}/api/batch/{batch_id}/export/stream",
+                    params={"since_id": since_id, "limit": limit},
+                    auth=(scanner_user, scanner_password),
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                if isinstance(payload, dict) and "results" in payload:
+                    return payload["results"] or []
+                return payload if isinstance(payload, list) else []
+        except Exception:
+            return []
+
     def _submit_batch_file(
         self,
         *,
@@ -1227,7 +1449,7 @@ class DnsDiscoveryManager:
         scanner_password: str,
         file_path: Path,
         batch_name: str,
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[str | None, int | None, str | None]:
         try:
             with httpx.Client(timeout=60.0, trust_env=False) as client:
                 with file_path.open("rb") as handle:
@@ -1248,12 +1470,19 @@ class DnsDiscoveryManager:
                 except Exception:
                     payload = None
                 if resp.is_success and isinstance(payload, dict) and payload.get("batch_id"):
-                    return str(payload["batch_id"]), None
+                    total_ips = payload.get("total_ips")
+                    total_count: int | None = None
+                    if total_ips is not None:
+                        try:
+                            total_count = max(0, int(total_ips))
+                        except (TypeError, ValueError):
+                            total_count = None
+                    return str(payload["batch_id"]), total_count, None
                 if isinstance(payload, dict) and payload.get("error"):
-                    return None, str(payload["error"])
-                return None, f"HTTP {resp.status_code}"
+                    return None, None, str(payload["error"])
+                return None, None, f"HTTP {resp.status_code}"
         except Exception as exc:
-            return None, str(exc)
+            return None, None, str(exc)
 
 
 _MANAGER: DnsDiscoveryManager | None = None

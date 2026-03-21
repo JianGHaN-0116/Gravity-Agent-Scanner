@@ -128,6 +128,11 @@ def init_db():
                 user_id      TEXT NOT NULL,
                 created_at   TEXT DEFAULT (datetime('now','localtime'))
             );
+            CREATE TABLE IF NOT EXISTS os_identify_ownership (
+                run_id       TEXT PRIMARY KEY,
+                user_id      TEXT NOT NULL,
+                created_at   TEXT DEFAULT (datetime('now','localtime'))
+            );
         """)
     _ensure_admin_accounts()
 
@@ -279,13 +284,14 @@ def _build_agent(uid: str):
     llm = ChatOpenAI(model=cfg["llm_model"],temperature=0,api_key=cfg["llm_api_key"],
         base_url=cfg["llm_base_url"],http_client=hc,http_async_client=ahc)
     tools=[am.list_organizations,am.query_org_stats,am.query_org_alive_ips,
-           am.identify_operating_systems, am.identify_devices_and_services,
            am.mine_org_patterns_6graph, am.mine_org_patterns_6forest, am.mine_org_patterns_entropy_ip,
            am.predict_org_candidates_6graph, am.predict_org_candidates_6forest, am.predict_org_candidates_entropy_ip, am.predict_org_candidates_6sense,
            am.predict_candidates_from_file,
            am.submit_scan,am.submit_scan_prefix,am.get_batch_status,am.get_alive_ips,
            am.start_dns_server_discovery, am.list_dns_server_discovery_runs,
-           am.get_dns_server_discovery_status, am.get_dns_server_discovery_results]
+           am.get_dns_server_discovery_status, am.get_dns_server_discovery_results,
+           am.identify_os_single, am.identify_os_batch, am.identify_os_from_scan_batch,
+           am.list_os_identify_runs, am.get_os_identify_status, am.get_os_identify_results]
     return create_react_agent(model=llm,tools=tools,prompt=am.SYSTEM_PROMPT)
 
 def _get_agent(uid: str):
@@ -723,54 +729,6 @@ def _infer_chat_pending_label(raw_msg: str, attached_file_path: str) -> str:
     if any(keyword in text for keyword in prediction_keywords):
         return "地址生成预测任务执行中"
 
-    os_detection_keywords = (
-        "操作系统识别",
-        "识别操作系统",
-        "os 识别",
-        "os识别",
-        "os 指纹",
-        "os指纹",
-        "identify_operating_systems",
-    )
-    if any(keyword in text for keyword in os_detection_keywords):
-        return "操作系统识别任务执行中"
-
-    service_probe_keywords = (
-        "端口",
-        "服务探测",
-        "服务识别",
-        "开放服务",
-        "banner",
-        "指纹识别",
-        "设备识别",
-        "service",
-        "fingerprint",
-    )
-    if any(keyword in text for keyword in service_probe_keywords):
-        full_port_keywords = (
-            "全端口",
-            "所有端口",
-            "全量端口",
-            "扫描全部端口",
-            "-p all",
-            "all ports",
-        )
-        custom_port_keywords = (
-            "指定端口",
-            "定制端口",
-            "常见端口",
-            "少量端口",
-            "部分端口",
-        )
-        has_port_list = bool(
-            re.search(r"(?<!\d)\d{1,5}\s*(?:[,/-]\s*\d{1,5})+", text)
-            or re.search(r"\bport\b.*\d{1,5}", text)
-        )
-        if any(keyword in text for keyword in full_port_keywords):
-            return "全端口服务探测任务执行中"
-        if any(keyword in text for keyword in custom_port_keywords) or has_port_list:
-            return "定制端口服务探测任务执行中"
-        return "全端口服务探测任务执行中"
 
     pattern_mining_keywords = (
         "模式挖掘",
@@ -1689,6 +1647,207 @@ def api_dns_discovery_results(run_id: str):
         })
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
+
+
+# ── OS 识别 ────────────────────────────────────────────────
+
+def _os_run_owned_by_user(run_id: str, user_id: str) -> bool:
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM os_identify_ownership WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+    return bool(row and row["user_id"] == user_id)
+
+
+@app.route("/api/os_identify/start", methods=["POST"])
+@login_required
+def api_os_identify_start():
+    cfg = _get_cfg(g.user["user_id"])
+    payload = request.get_json(silent=True) or {}
+    targets_raw = str(payload.get("targets") or "").strip()
+    mode = str(payload.get("mode") or "os_only").strip()
+    run_name = str(payload.get("name") or "").strip()
+    scanner_api = cfg.get("scanner_api", "http://127.0.0.1:3000")
+
+    if not targets_raw:
+        return jsonify({"error": "缺少 targets 参数"}), 400
+    if mode not in ("os_only", "service"):
+        return jsonify({"error": "mode 仅支持: os_only / service"}), 400
+
+    try:
+        import agent as am
+        from os_identify import get_os_identify_manager
+
+        # 解析目标 IP
+        ips: list[str] = []
+        if targets_raw.startswith("batch:"):
+            batch_id = targets_raw[len("batch:"):].strip()
+            if not batch_id:
+                return jsonify({"error": "batch: 后缺少 batch_id"}), 400
+            # 从 scanner 批次获取存活 IP
+            try:
+                with httpx.Client(timeout=15.0, trust_env=False) as client:
+                    resp = client.get(
+                        f"{scanner_api}/api/batch/{batch_id}/txt",
+                        auth=(cfg.get("scanner_user", "admin"), cfg.get("scanner_password", "admin123")),
+                    )
+                if resp.status_code == 200:
+                    for line in resp.text.splitlines():
+                        ip = am._canonical_ip(line.strip())
+                        if ip:
+                            ips.append(ip)
+                else:
+                    return jsonify({"error": f"无法获取批次 {batch_id} 存活地址（HTTP {resp.status_code}）"}), 502
+            except Exception as exc:
+                return jsonify({"error": f"无法获取批次存活地址: {exc}"}), 502
+        elif targets_raw.startswith("文件:"):
+            fpath = targets_raw[len("文件:"):].strip()
+            if not Path(fpath).is_file():
+                return jsonify({"error": f"文件不存在: {fpath}"}), 400
+            for line in Path(fpath).read_text(encoding="utf-8", errors="ignore").splitlines():
+                ip = am._canonical_ip(line.strip())
+                if ip:
+                    ips.append(ip)
+        else:
+            for line in targets_raw.splitlines():
+                ip = am._canonical_ip(line.strip())
+                if ip:
+                    ips.append(ip)
+
+        if not ips:
+            return jsonify({"error": "没有有效的 IP 地址"}), 400
+
+        manager = get_os_identify_manager()
+        run = manager.start_os_identify(
+            targets=ips,
+            mode=mode,
+            name=run_name or None,
+        )
+        with _db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO os_identify_ownership(run_id,user_id) VALUES(?,?)",
+                (run["run_id"], g.user["user_id"]),
+            )
+        return jsonify(run)
+    except Exception as exc:
+        return jsonify({"error": f"启动 OS 识别任务失败: {exc}"}), 500
+
+
+@app.route("/api/os_identify/from_batch", methods=["POST"])
+@login_required
+def api_os_identify_from_batch():
+    cfg = _get_cfg(g.user["user_id"])
+    payload = request.get_json(silent=True) or {}
+    batch_id = str(payload.get("batch_id") or "").strip()
+    mode = str(payload.get("mode") or "os_only").strip()
+    run_name = str(payload.get("name") or "").strip()
+    sample_limit = max(0, int(payload.get("sample_limit") or 0))
+
+    if not batch_id:
+        return jsonify({"error": "缺少 batch_id 参数"}), 400
+    if mode not in ("os_only", "service"):
+        return jsonify({"error": "mode 仅支持: os_only / service"}), 400
+
+    try:
+        from os_identify import get_os_identify_manager
+
+        manager = get_os_identify_manager()
+        run = manager.start_os_identify_from_batch(
+            batch_id=batch_id,
+            mode=mode,
+            name=run_name or None,
+            scanner_api=cfg.get("scanner_api", "http://127.0.0.1:3000"),
+            scanner_user=cfg.get("scanner_user", "admin"),
+            scanner_password=cfg.get("scanner_password", "admin123"),
+            sample_limit=sample_limit,
+        )
+        with _db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO os_identify_ownership(run_id,user_id) VALUES(?,?)",
+                (run["run_id"], g.user["user_id"]),
+            )
+        return jsonify(run)
+    except Exception as exc:
+        return jsonify({"error": f"启动 OS 识别任务失败: {exc}"}), 500
+
+
+@app.route("/api/os_identify/runs")
+@login_required
+def api_os_identify_runs():
+    limit = int(request.args.get("limit", 20) or 20)
+    try:
+        from os_identify import get_os_identify_manager
+
+        manager = get_os_identify_manager()
+        runs = manager.list_runs(limit=limit)
+        if g.user["role"] != "admin":
+            uid = g.user["user_id"]
+            runs = [run for run in runs if _os_run_owned_by_user(run.get("run_id", ""), uid)]
+        return jsonify(runs)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/os_identify/run/<run_id>")
+@login_required
+def api_os_identify_run(run_id: str):
+    try:
+        from os_identify import get_os_identify_manager
+
+        if g.user["role"] != "admin" and not _os_run_owned_by_user(run_id, g.user["user_id"]):
+            return jsonify({"error": "无权限访问此任务"}), 403
+
+        manager = get_os_identify_manager()
+        run = manager.get_run(run_id)
+        if not run:
+            return jsonify({"error": f"未找到 OS 识别任务 {run_id}"}), 404
+        return jsonify(run)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/os_identify/run/<run_id>/status")
+@login_required
+def api_os_identify_run_status(run_id: str):
+    try:
+        from os_identify import get_os_identify_manager
+
+        if g.user["role"] != "admin" and not _os_run_owned_by_user(run_id, g.user["user_id"]):
+            return jsonify({"error": "无权限访问此任务"}), 403
+
+        manager = get_os_identify_manager()
+        summary = manager.get_summary(run_id)
+        return jsonify(summary)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/os_identify/run/<run_id>/results")
+@login_required
+def api_os_identify_results(run_id: str):
+    limit = max(1, int(request.args.get("limit", 200) or 200))
+    os_filter = (request.args.get("os_filter") or "").strip()
+    try:
+        from os_identify import get_os_identify_manager
+
+        if g.user["role"] != "admin" and not _os_run_owned_by_user(run_id, g.user["user_id"]):
+            return jsonify({"error": "无权限访问此任务"}), 403
+
+        manager = get_os_identify_manager()
+        run = manager.get_run(run_id)
+        if not run:
+            return jsonify({"error": f"未找到 OS 识别任务 {run_id}"}), 404
+        results = manager.get_results(
+            run_id,
+            limit=limit,
+            os_filter=os_filter or None,
+        )
+        summary = manager.get_summary(run_id)
+        return jsonify({"run": run, "results": results, "summary": summary})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
 
 @app.route("/api/scanner/health")
 def api_scanner_health():

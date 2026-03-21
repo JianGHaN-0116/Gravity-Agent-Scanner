@@ -481,6 +481,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/", get(index_page))
         .route("/api/batch", post(upload_batch).get(list_batches))
         .route("/api/batch/:id/export", get(export_batch_results))
+        .route("/api/batch/:id/export/stream", get(stream_batch_results))
         .route("/api/batch/:id/txt", get(download_batch_txt))
         .route("/api/agent/task", get(pull_task))
         .route("/api/agent/result", post(submit_result))
@@ -1121,6 +1122,44 @@ async fn export_batch_results(
         .await
         .unwrap_or_default();
     Json(results).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    since_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn stream_batch_results(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Path(batch_id): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
+    let (user, pass) = match extract_basic_auth(&headers) {
+        Some(c) => c,
+        None => return unauthorized("username and password required"),
+    };
+    if state.authenticate(&user, &pass).is_none() {
+        return unauthorized("invalid credentials");
+    }
+    let limit = q.limit.unwrap_or(1000).min(10000);
+    let since_id = q.since_id.unwrap_or(0);
+    let results = match state.db.get_scan_results_since(&batch_id, since_id, limit).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("❌ stream_batch_results error: {}", e);
+            return Json(serde_json::json!({
+                "error": format!("DB error: {}", e)
+            })).into_response();
+        }
+    };
+    Json(serde_json::json!({
+        "batch_id": batch_id,
+        "since_id": since_id,
+        "count": results.len(),
+        "results": results
+    })).into_response()
 }
 
 async fn download_batch_txt(
