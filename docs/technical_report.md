@@ -1,6 +1,6 @@
 # GravityAgent 项目技术报告
 
-更新时间：2026-03-21
+更新时间：2026-03-22
 
 ## 1. 项目概述
 
@@ -117,8 +117,8 @@ final/
 │   ├── sixsense_bridge.py
 │   └── org_ipv6_mapping.json
 ├── os_identify/
-│   ├── pipeline.py              # 核心识别流程
-│   ├── nmap_fingerprints.py    # 指纹库解析与匹配
+│   ├── pipeline.py              # 核心识别流程（1309 行）
+│   ├── nmap_fingerprints.py    # 指纹库解析与匹配（790 行）
 │   ├── nmap-os-db              # nmap OS 指纹库副本
 │   ├── os_identify.db          # SQLite 结果库
 │   └── README.md               # 子模块说明
@@ -373,6 +373,26 @@ Web 端使用 `agent/users.db` 保存：
 ```text
 /home/mlnba4090/final/download/<uid>/
 ```
+
+下载目录按功能进一步细分：
+
+```text
+download/<uid>/
+├── os_identify/          # OS 识别报告（JSON/Markdown）
+├── candidates/           # 候选地址生成结果
+├── patterns/            # 模式挖掘结果
+├── alive_ips/           # 存活地址导出
+├── batch_results/       # 批次扫描结果
+└── service_probe/        # 服务探测结果
+```
+
+历史报告文件可通过迁移脚本归档到新目录：
+
+```bash
+python migrate_results_to_user_isolated_storage.py [--dry-run]
+```
+
+该脚本位于仓库根目录，可将 `os_identify/runtime/` 中的历史报告迁移到 `download/<uid>/os_identify/`。
 
 ### 3.5 独立数据可视化 WebUI
 
@@ -741,6 +761,32 @@ Agent 的按组织取种子逻辑依赖 `scan_results` 和 `service_observations
 ### 9.5 OS 识别置信度依赖指纹库覆盖
 
 当前 OS 识别的置信度取决于 nmap-os-db 中是否包含目标 OS 的指纹。对于指纹库中不存在的 OS，识别结果可能不准确。
+
+### 9.6 数据库文件无效导致写入静默失败
+
+**问题**：`os_identify.db` 文件若以 `touch` 创建为空文件，SQLite 连接后 `CREATE TABLE IF NOT EXISTS` 会静默失败——空数据库文件不会报错，导致所有数据写入 WAL 而不落盘，表面看程序正常运行但数据库始终为空。
+
+**现象**：调用 `start_os_identify()` 返回成功，WAL 文件持续增长，但 `os_results` 表始终无数据。
+
+**修复**：在 `_ensure_db_file()` 中检测文件大小 < 512 字节时尝试连接验证，无效则删除重建。同时对已产生的 WAL 用 `PRAGMA wal_checkpoint(TRUNCATE)` 将数据恢复回主库。
+
+**代码证据**：`os_identify/pipeline.py` 第 566-579 行。
+
+### 9.7 报告文件写入路径导致归档失败
+
+**问题**：`_export_os_report()` 将报告写入 `os_identify/runtime/` 目录，不在 Web 归档逻辑的允许范围（`download/`）内，导致文件无法被归档到用户可见目录，始终显示"未归档文件"。
+
+**修复**：修改 `_export_os_report()` 使用 `runtime_paths.user_result_path()` 将报告写入 `download/<user>/os_identify/` 用户隔离目录，同时确保报告通过归档逻辑正确注册。
+
+**代码证据**：`agent/agent.py` 第 764-773 行。
+
+### 9.8 `identify_os_from_scan_batch` 参数名错误
+
+**问题**：`OsIdentifyManager` 中方法定义使用 `batch_id` 参数，但 `agent.py` 调用时传入 `scanner_api` 等参数位置对应错误，导致参数被错误赋值。
+
+**修复**：新增 `start_os_identify_from_batch()` 方法，参数顺序与调用方完全匹配。
+
+**代码证据**：`os_identify/pipeline.py` 第 676-762 行。
 
 ## 10. 建议的后续文档化方向
 

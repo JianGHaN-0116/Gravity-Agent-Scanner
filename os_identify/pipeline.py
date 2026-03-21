@@ -567,6 +567,17 @@ class OsIdentifyManager:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.db_path.exists():
             self.db_path.touch()
+            return
+        # 如果文件存在但不是有效的 SQLite 数据库（太小或无有效头），则重建
+        if self.db_path.stat().st_size < 512:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                conn.execute("SELECT 1")
+                conn.close()
+            except Exception:
+                # 文件无效，重建
+                self.db_path.unlink()
+                self.db_path.touch()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
@@ -661,6 +672,57 @@ class OsIdentifyManager:
 
         self.ensure_started()
         return self.get_run(run_id) or {"run_id": run_id, "name": run_name}
+
+    def start_os_identify_from_batch(
+        self,
+        batch_id: str,
+        name: str | None = None,
+        timeout: float = DEFAULT_SCAN_TIMEOUT,
+        scanner_api: str = "http://127.0.0.1:3000",
+        scanner_user: str = "admin",
+        scanner_password: str = "admin123",
+        sample_limit: int = 0,
+    ) -> dict[str, Any]:
+        """
+        从 gravity-scanner 已有扫描批次读取存活地址，启动 OS 识别任务。
+
+        Args:
+            batch_id: Scanner 批次 ID
+            name: 任务名称（可选）
+            timeout: 探测超时（秒）
+            scanner_api: Scanner API 地址
+            scanner_user: Scanner 用户名
+            scanner_password: Scanner 密码
+            sample_limit: 最多处理多少个 IP，0 表示不限制
+        """
+        import httpx
+
+        try:
+            with httpx.Client(timeout=30.0, trust_env=False) as client:
+                resp = client.get(
+                    f"{scanner_api}/api/batch/{batch_id}/txt",
+                    auth=(scanner_user, scanner_password),
+                )
+            if resp.status_code != 200:
+                return {"error": f"无法获取批次 {batch_id} 存活地址（HTTP {resp.status_code}）"}
+            ips: list[str] = []
+            for line in resp.text.splitlines():
+                ip = _canonical_ip(line.strip())
+                if ip:
+                    ips.append(ip)
+        except Exception as exc:
+            return {"error": f"获取批次存活地址失败: {exc}"}
+
+        if not ips:
+            return {"error": f"批次 {batch_id} 没有存活地址"}
+
+        if sample_limit > 0 and len(ips) > sample_limit:
+            import random
+            random.seed(42)
+            ips = random.sample(ips, sample_limit)
+
+        run_name = name or f"from_batch_{batch_id[:8]}"
+        return self.start_os_identify(targets=ips, name=run_name, timeout=timeout)
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 200))
@@ -1101,8 +1163,16 @@ class OsIdentifyManager:
         run_id: str,
         format: str = "json",
         output_path: str | Path | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        """导出报告为 JSON 或 Markdown 格式"""
+        """导出报告为 JSON 或 Markdown 格式
+        
+        Args:
+            run_id: 任务 ID
+            format: 输出格式 (json/markdown)
+            output_path: 自定义输出路径
+            user_id: 用户 ID，用于用户隔离存储（download/<user>/os_identify/）
+        """
         report = self.generate_confidence_report(run_id)
         if "error" in report:
             return report
@@ -1122,6 +1192,17 @@ class OsIdentifyManager:
             output_path.write_text(content, encoding="utf-8")
             return {"success": True, "path": str(output_path)}
         else:
+            # 如果提供了 user_id，使用用户隔离存储路径
+            if user_id:
+                try:
+                    from agent.runtime_paths import user_os_identify_path
+                    report_name = f"report_{run_id[:8]}"
+                    save_path = user_os_identify_path(user_id, report_name, suffix=f".{ext}")
+                    save_path.write_text(content, encoding="utf-8")
+                    return {"success": True, "path": str(save_path), "content": content}
+                except ImportError:
+                    pass  # fallback to default path
+            
             default_name = f"os_report_{run_id[:8]}.{ext}"
             default_path = RUNTIME_DIR / default_name
             default_path.parent.mkdir(parents=True, exist_ok=True)

@@ -257,6 +257,7 @@ def _register_user_file(uid: str, file_path: Path) -> str:
 
 def _configure_agent_runtime(uid: str):
     import agent as am
+    from runtime_paths import set_current_user
 
     cfg = _get_cfg(uid)
     am.SCANNER_API = cfg["scanner_api"]
@@ -265,6 +266,10 @@ def _configure_agent_runtime(uid: str):
     am.LLM_API_KEY = cfg["llm_api_key"]
     am.LLM_BASE_URL = cfg["llm_base_url"]
     am.LLM_MODEL = cfg["llm_model"]
+    
+    # 设置当前用户上下文，用于用户隔离存储
+    set_current_user(uid)
+    
     return am
 
 def _build_agent(uid: str):
@@ -1721,7 +1726,6 @@ def api_os_identify_start():
         manager = get_os_identify_manager()
         run = manager.start_os_identify(
             targets=ips,
-            mode=mode,
             name=run_name or None,
         )
         with _db() as conn:
@@ -1740,14 +1744,11 @@ def api_os_identify_from_batch():
     cfg = _get_cfg(g.user["user_id"])
     payload = request.get_json(silent=True) or {}
     batch_id = str(payload.get("batch_id") or "").strip()
-    mode = str(payload.get("mode") or "os_only").strip()
     run_name = str(payload.get("name") or "").strip()
     sample_limit = max(0, int(payload.get("sample_limit") or 0))
 
     if not batch_id:
         return jsonify({"error": "缺少 batch_id 参数"}), 400
-    if mode not in ("os_only", "service"):
-        return jsonify({"error": "mode 仅支持: os_only / service"}), 400
 
     try:
         from os_identify import get_os_identify_manager
@@ -1755,7 +1756,6 @@ def api_os_identify_from_batch():
         manager = get_os_identify_manager()
         run = manager.start_os_identify_from_batch(
             batch_id=batch_id,
-            mode=mode,
             name=run_name or None,
             scanner_api=cfg.get("scanner_api", "http://127.0.0.1:3000"),
             scanner_user=cfg.get("scanner_user", "admin"),

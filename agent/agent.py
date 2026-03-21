@@ -49,9 +49,14 @@ from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 from dns_server_find import get_dns_discovery_manager
 from dns_server_find.cidr_utils import expand_ipv4_int_range, iter_ipv4_chunk_bounds
-from os_identify import get_os_identify_manager
+from os_identify import get_os_identify_manager, RUNTIME_DIR as _OS_RUNTIME_DIR
 from postgres_fallback import list_batches as pg_list_batches
-from runtime_paths import agent_export_path, agent_temp_path, ensure_runtime_roots
+from runtime_paths import (
+    agent_export_path, agent_temp_path, ensure_runtime_roots,
+    get_current_user, user_result_path,
+    FEATURE_ALIVE, FEATURE_PATTERNS, FEATURE_CANDIDATES,
+    FEATURE_OS_IDENTIFY, FEATURE_BATCH,
+)
 from sixforest import SixForestError, SixForestMiner
 from sixgraph import SixGraphError, SixGraphMiner
 from sixsense import SixSenseError, SixSenseMiner
@@ -737,7 +742,8 @@ def _safe_output_token(raw: str, default: str) -> str:
 
 
 def _export_txt(category: str, stem: str, *, prefix: str | None = None) -> Path:
-    return agent_export_path(category, stem, suffix=".txt", prefix=prefix)
+    """导出文本文件，使用用户隔离存储"""
+    return user_result_path(get_current_user(), category, stem, suffix=".txt", prefix=prefix)
 
 
 def _make_temp_submission_file(prefix: str, lines: list[str]) -> Path:
@@ -753,6 +759,18 @@ def _export_json(category: str, stem: str, *, prefix: str | None = None) -> Path
 
 def _export_markdown(category: str, stem: str, *, prefix: str | None = None) -> Path:
     return agent_export_path(category, stem, suffix=".md", prefix=prefix)
+
+
+def _export_os_report(stem: str, content: str, suffix: str = ".json") -> Path:
+    """导出OS识别报告到用户隔离目录 download/<user>/os_identify/"""
+    from runtime_paths import FEATURE_OS_IDENTIFY, user_result_path, get_current_user
+    uid = get_current_user()
+    # 使用 IP 或短标识作为文件名
+    safe_stem = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in stem)
+    out_path = user_result_path(uid, FEATURE_OS_IDENTIFY, safe_stem, suffix=suffix)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(content, encoding="utf-8")
+    return out_path
 
 
 def _expand_prefix_to_targets(prefix_str: str, budget: int = 65536) -> tuple[list[str], str]:
@@ -1181,7 +1199,7 @@ def query_org_alive_ips(
         lines.append(f"  … 共 {total:,} 条，此处仅展示前 {DISPLAY_CAP} 条")
 
     if save_file:
-        out_path = _export_txt("alive", matched, prefix="alive")
+        out_path = _export_txt(FEATURE_ALIVE, matched, prefix="alive")
         out_path.write_text("\n".join(all_alive))
         lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
@@ -1267,7 +1285,7 @@ def mine_org_patterns_6graph(
     if total > 100:
         save_file = True
     if save_file:
-        out_path = _export_txt("patterns", matched, prefix="6graph")
+        out_path = _export_txt(FEATURE_PATTERNS, matched, prefix="6graph")
         text_lines: list[str] = []
         for idx, row in enumerate(patterns, start=1):
             text_lines.append(
@@ -1350,7 +1368,7 @@ def mine_org_patterns_6forest(
     if total > 100:
         save_file = True
     if save_file:
-        out_path = _export_txt("patterns", matched, prefix="6forest")
+        out_path = _export_txt(FEATURE_PATTERNS, matched, prefix="6forest")
         text_lines: list[str] = []
         for idx, row in enumerate(patterns, start=1):
             text_lines.append(
@@ -1449,7 +1467,7 @@ def mine_org_patterns_entropy_ip(
     if rules_total > 100:
         save_file = True
     if save_file:
-        out_path = _export_txt("patterns", matched, prefix="entropy_ip")
+        out_path = _export_txt(FEATURE_PATTERNS, matched, prefix="entropy_ip")
         report_lines: list[str] = [
             f"# Org: {matched}",
             "# Strategy: Entropy/IP",
@@ -1565,7 +1583,7 @@ def predict_org_candidates_6graph(
 
     out_path: Path | None = None
     if save_file or len(candidates) > 100:
-        out_path = _export_txt("candidates", matched, prefix="6graph")
+        out_path = _export_txt(FEATURE_CANDIDATES, matched, prefix="6graph")
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
 
@@ -1655,7 +1673,7 @@ def predict_org_candidates_6forest(
 
     out_path: Path | None = None
     if save_file or len(candidates) > 100:
-        out_path = _export_txt("candidates", matched, prefix="6forest")
+        out_path = _export_txt(FEATURE_CANDIDATES, matched, prefix="6forest")
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
 
@@ -1749,7 +1767,7 @@ def predict_org_candidates_entropy_ip(
 
     out_path: Path | None = None
     if save_file or len(candidates) > 100:
-        out_path = _export_txt("candidates", matched, prefix="entropy_ip")
+        out_path = _export_txt(FEATURE_CANDIDATES, matched, prefix="entropy_ip")
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
 
@@ -1997,7 +2015,7 @@ def predict_candidates_from_file(
         if result.get("aliased_file"):
             lines.append(f"✅ 6Sense 别名结果已保存到: {result['aliased_file']}")
     elif save_file or len(candidates) > 100:
-        out_path = _export_txt("candidates", Path(file_path).stem, prefix=algo)
+        out_path = _export_txt(FEATURE_CANDIDATES, Path(file_path).stem, prefix=algo)
         out_path.write_text("\n".join(candidates) + "\n", encoding="utf-8")
         lines.append(f"\n✅ 完整候选列表已保存到: {out_path}")
 
@@ -2409,7 +2427,7 @@ def get_alive_ips(
         msg_lines.append(f"  … 共 {total:,} 条，此处仅展示前 {DISPLAY_CAP} 条")
 
     if save_file:
-        out_path = _export_txt("alive", batch_id[:8], prefix="alive")
+        out_path = _export_txt(FEATURE_ALIVE, batch_id[:8], prefix="alive")
         out_path.write_text("\n".join(ips))
         msg_lines.append(f"\n✅ 完整列表（{total:,} 条）已保存到: {out_path}")
 
@@ -2775,19 +2793,16 @@ def identify_os_single(
     try:
         report_data = _build_single_report(canon, result)
 
-        # 写入 JSON
+        # 写入 JSON 到 os_identify/runtime/
         json_stem = f"os_conf_{canon}"
-        json_path = _export_json("os_identify", json_stem)
-        json_path.write_text(
-            _json.dumps(report_data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        json_content = _json.dumps(report_data, ensure_ascii=False, indent=2)
+        json_path = _export_os_report(json_stem, json_content, suffix=".json")
         json_path_str = str(json_path)
 
-        # 写入 Markdown
+        # 写入 Markdown 到 os_identify/runtime/
         md_stem = f"os_conf_{canon}"
-        md_path = _export_markdown("os_identify", md_stem)
-        md_path.write_text(_format_single_markdown(report_data), encoding="utf-8")
+        md_content = _format_single_markdown(report_data)
+        md_path = _export_os_report(md_stem, md_content, suffix=".md")
         md_path_str = str(md_path)
     except Exception as r_exc:
         report_exc_str = str(r_exc)
@@ -3040,19 +3055,16 @@ def get_os_identify_results(
     if save_file:
         import json as _json
         full_rows = manager.get_results(run_id.strip(), limit=5000, os_filter=os_filter.strip() or None)
-        out_path = _export_json("os_identify", run_id[:12], prefix="os_identify")
-        out_path.write_text(
-            _json.dumps(
-                {
-                    "run": run,
-                    "results": full_rows,
-                    "summary": manager.get_summary(run_id.strip()),
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        json_content = _json.dumps(
+            {
+                "run": run,
+                "results": full_rows,
+                "summary": manager.get_summary(run_id.strip()),
+            },
+            ensure_ascii=False,
+            indent=2,
         )
+        out_path = _export_os_report(f"os_identify_{run_id[:12]}", json_content, suffix=".json")
         lines.append("")
         lines.append(f"✅ 完整结果（{len(full_rows)} 条）已保存到: {out_path}")
 
@@ -3127,6 +3139,7 @@ def generate_os_confidence_report(
         result = manager.export_report(
             run_id=run_id.strip(),
             format=format.strip().lower(),
+            user_id=get_current_user(),
         )
     except Exception as exc:
         return f"生成报告失败: {exc}"

@@ -28,6 +28,18 @@ PORT=8091 python3 app.py
 2. `GRAVITY_DB_URL`
 3. `DATABASE_URL`
 4. `postgres://gravity:gravity@127.0.0.1:5432/gravity_scanner`
+```
+BEGIN;
+TRUNCATE TABLE
+  result_spool,
+  scan_tasks,
+  scan_range_leases,
+  scan_ipv6_range_leases,
+  scan_task_ranges,
+  scan_task_ipv6_ranges,
+  batches;
+COMMIT;
+```
 
 也可以在页面顶部直接修改并测试。
 

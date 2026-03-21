@@ -1,6 +1,6 @@
 # IPv6 Intelligence Agent
 
-更新时间：2026-03-19
+更新时间：2026-03-22
 
 `gravity-scanner` 的交互式查询与分析前端，读取共享数据目录 `/home/mlnba4090/final/`。当前主数据面由 PostgreSQL 主库、批次级 SQLite、Web 自身 `users.db` 和独立 `dbui` 共同组成。
 

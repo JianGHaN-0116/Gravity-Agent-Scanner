@@ -1,7 +1,7 @@
 # GravityAgent 工程化平台汇报
 
 **汇报时间**：2026 年 3 月
-**文档版本**：v2.1（整合技术报告 + OS 识别子模块 + README 全量内容）
+**文档版本**：v2.2（整合技术报告 + OS 识别子模块 + README 全量内容）
 **更新日期**：2026-03-22
 
 ---
@@ -79,8 +79,8 @@ GravityAgent 解决的是：**把 IPv6 地址挖掘研究从"单次离线实验"
 ```
 final/
 ├── agent/
-│   ├── agent.py              # Agent 核心（3146 行）
-│   ├── web_app.py            # Web 平台（2195 行）
+│   ├── agent.py              # Agent 核心（3325 行）
+│   ├── web_app.py            # Web 平台（2194 行）
 │   ├── runtime_paths.py       # 路径规范
 │   ├── sixgraph.py           # 6Graph 适配层
 │   ├── sixforest.py          # 6Forest 适配层
@@ -89,8 +89,8 @@ final/
 │   ├── sixsense_train.py     # 6Sense 训练桥接
 │   └── sixsense_bridge.py    # 6Sense 生成桥接
 ├── os_identify/
-│   ├── pipeline.py            # 识别流程（1229 行）
-│   ├── nmap_fingerprints.py  # 指纹解析（791 行）
+│   ├── pipeline.py            # 识别流程（1309 行）
+│   ├── nmap_fingerprints.py  # 指纹解析（790 行）
 │   ├── nmap-os-db            # 指纹库（5652 条）
 │   └── os_identify.db        # 结果库
 ├── gravity-scanner/           # Rust 扫描系统
@@ -151,7 +151,7 @@ final/
 
 `agent.py` 通过 `create_react_agent` 将多个 Python 函数注册为工具，模型根据用户意图自动选工具执行。
 
-**OS 识别相关工具**（agent.py 约第 2590-2812 行）：
+**OS 识别相关工具**（agent.py 约第 2613-3140 行）：
 
 ```
 identify_os_single           # 单 IP 识别
@@ -249,19 +249,19 @@ agent.identify_os_single("202.194.64.1")
     │      写入 os_results 表（识别结果）
     │
     ├─ 7. 生成置信度分析报告（JSON）
-    │      路径：runs/agent/exports/os_identify/os_conf_<IP>.json
+    │      路径：download/<user>/os_identify/os_identify_os_conf_<IP>_<timestamp>.json
     │      包含：report_info, identification_result, os_candidates,
     │             target_features, port_features, error
     │
     ├─ 8. 生成置信度分析报告（Markdown）
-    │      路径：runs/agent/exports/os_identify/os_conf_<IP>.md
+    │      路径：download/<user>/os_identify/os_identify_os_conf_<IP>_<timestamp>.md
     │      包含：识别结果表、候选 OS 表、网络特征表、TTL 推断
     │
     └─ 9. 返回给用户
            显示：OS 名称、置信度、候选列表、文件路径
 ```
 
-**关键代码位置**（agent.py 第 2594-2812 行）：
+**关键代码位置**（agent.py 第 2613-2782 行）：
 
 ```python
 # 识别完成后三步并行的完整处理：
@@ -361,7 +361,8 @@ tcp_options = (
 所有运行期产物统一归入 `runs/` 目录：
 
 ```
-runs/agent/exports/      # 归档导出（用户可复用）
+runs/agent/exports/      # 归档导出（已迁移至 download/<uid>/<feature>/）
+download/<uid>/<feature>/ # 用户隔离下载目录（推荐）
 runs/agent/tmp/          # 提交前临时文件
 runs/agent/jobs/         # 后台任务状态
 runs/6sense/train/       # 训练工作目录
@@ -476,7 +477,23 @@ runs/6sense/generation/  # 生成工作目录
 
 **解决方案**：修改 `identify_os_single`，在识别完成后调用 `start_os_identify()` 写入数据库，并生成 JSON + Markdown 置信度报告存档，同时返回下载链接。
 
-**代码证据**：`agent/agent.py` 第 2594-2812 行。
+**代码证据**：`agent/agent.py` 第 2613-2782 行。
+
+### 7.9 数据库文件无效导致写入静默失败
+
+**问题**：`os_identify.db` 文件如果以 `touch` 创建为空文件，SQLite 连接后 `CREATE TABLE IF NOT EXISTS` 会静默失败（空数据库文件不报错），导致所有数据写入 WAL 但不落盘。
+
+**解决方案**：修改 `_ensure_db_file()`，检测文件大小 < 512 字节时尝试连接验证，无效则删除重建。同时在排查时用 `PRAGMA wal_checkpoint(TRUNCATE)` 将 WAL 数据恢复回主库。
+
+**代码证据**：`os_identify/pipeline.py` 第 566-579 行。
+
+### 7.10 报告文件未归档到用户可见目录
+
+**问题**：OS 识别报告写入 `os_identify/runtime/` 目录，不在 `download/<user>/` 目录下，Web 归档逻辑无法处理，显示"未归档文件"。
+
+**解决方案**：修改 `_export_os_report()` 使用 `runtime_paths.user_result_path()` 将报告写入 `download/<user>/os_identify/` 用户隔离目录。历史文件可通过 `migrate_results_to_user_isolated_storage.py` 迁移。
+
+**代码证据**：`agent/agent.py` 第 764-773 行。
 
 ---
 
@@ -515,8 +532,13 @@ runs/6sense/generation/  # 生成工作目录
 | TCP 包解析与特征提取 | `os_identify/nmap_fingerprints.py` | 383-486 |
 | 指纹库解析 | `os_identify/nmap_fingerprints.py` | 122-243 |
 | 相似度打分算法 | `os_identify/nmap_fingerprints.py` | 512-648 |
-| 置信度报告生成 | `os_identify/pipeline.py` | 919-1042 |
-| identify_os_single（含写库+报告） | `agent/agent.py` | 2594-2812 |
+| 置信度报告生成 | `os_identify/pipeline.py` | 981-1042 |
+| identify_os_single（含写库+报告） | `agent/agent.py` | 2613-2782 |
+| get_os_identify_results（含归档） | `agent/agent.py` | 3010-3072 |
+| generate_os_confidence_report | `agent/agent.py` | 3120-3140 |
+| _export_os_report（用户隔离路径） | `agent/agent.py` | 764-773 |
+| 数据库无效文件自动重建 | `os_identify/pipeline.py` | 566-579 |
+| start_os_identify_from_batch | `os_identify/pipeline.py` | 676-762 |
 | Agent 工具注册 | `agent/agent.py` | 3070-3119 |
 | 6Sense 总控 | `agent/sixsense.py` | — |
 | 6Sense 训练桥接 | `agent/sixsense_train.py` | — |

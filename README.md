@@ -1,6 +1,6 @@
 # GravityAgent
 
-更新时间：2026-03-21
+更新时间：2026-03-22
 
 一个面向 IPv6 扫描场景的工程化平台：把研究型地址生成算法、批量扫描系统、组织情报查询、多用户 Web 入口和文件归档串成一个闭环。
 
@@ -240,13 +240,11 @@ rm /home/mlnba4090/final/data/batch_YOUR_BATCH_ID.db*
 
 ### 运行期产物
 
-- `runs/agent/exports/`：导出结果
-- `runs/agent/tmp/`：临时目标文件
-- `runs/agent/jobs/`：后台任务状态
+- `runs/agent/exports/`：归档导出（历史文件）
 - `os_identify/os_identify.db`：OS 识别结果
 - `data/batch_*.db`：批次扫描结果
 - `upload/<uid>/`：用户上传
-- `download/<uid>/`：用户下载
+- `download/<uid>/<feature>/`：用户隔离下载目录（含 os_identify/candidates/patterns 等子目录）
 
 ## 进一步阅读
 
