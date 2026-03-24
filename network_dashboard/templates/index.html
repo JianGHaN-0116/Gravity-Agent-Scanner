@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>设备网络监测面板</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>设备网络监测面板</h1>
+        <p id="last-updated">等待首帧数据...</p>
+      </header>
+
+      <section class="card-grid">
+        <article class="card">
+          <h2>主机</h2>
+          <ul>
+            <li>主机名：<strong id="hostname">-</strong></li>
+            <li>IP：<strong id="host-ip">-</strong></li>
+            <li>运行时长：<strong id="uptime">-</strong></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h2>TCP 状态</h2>
+          <ul>
+            <li>总连接：<strong id="tcp-total">0</strong></li>
+            <li>ESTABLISHED：<strong id="tcp-established">0</strong></li>
+            <li>LISTEN：<strong id="tcp-listen">0</strong></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h2>实时速率</h2>
+          <ul>
+            <li>下载：<strong id="rx-rate">0 B/s</strong></li>
+            <li>上传：<strong id="tx-rate">0 B/s</strong></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h2>主要网口 eno1</h2>
+          <ul>
+            <li>链路状态：<strong id="eno1-operstate">-</strong></li>
+            <li>速率/双工：<strong id="eno1-link">-</strong></li>
+            <li>MTU：<strong id="eno1-mtu">-</strong></li>
+            <li>MAC：<strong id="eno1-mac">-</strong></li>
+            <li>IPv4：<strong id="eno1-ipv4">-</strong></li>
+            <li>IPv6：<strong id="eno1-ipv6">-</strong></li>
+            <li>错误/丢包：<strong id="eno1-errors">-</strong></li>
+          </ul>
+        </article>
+      </section>
+
+      <section class="card chart-card">
+        <div class="chart-toolbar">
+          <h2>eno1 历史趋势</h2>
+          <div class="toolbar-controls">
+            <label for="history-range">时间范围</label>
+            <select id="history-range">
+              <option value="1h">近 1 小时</option>
+              <option value="6h">近 6 小时</option>
+              <option value="24h" selected>近 24 小时</option>
+              <option value="7d">近 7 天</option>
+              <option value="14d">近 14 天</option>
+            </select>
+            <button id="load-history-btn" type="button">查询并加载</button>
+          </div>
+        </div>
+        <p id="history-status" class="history-status">等待加载历史数据...</p>
+        <div class="chart-grid">
+          <div class="chart-panel">
+            <h3>流量走势图（每采样间隔）</h3>
+            <canvas id="traffic-chart"></canvas>
+          </div>
+          <div class="chart-panel">
+            <h3>速率走势图</h3>
+            <canvas id="rate-chart"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>网卡流量明细</h2>
+        <div class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>接口</th>
+                <th>接收字节</th>
+                <th>发送字节</th>
+                <th>接收包</th>
+                <th>发送包</th>
+              </tr>
+            </thead>
+            <tbody id="iface-table-body">
+              <tr>
+                <td colspan="5" class="empty-row">暂无数据</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+  </body>
+</html>

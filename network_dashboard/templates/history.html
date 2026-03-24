@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>历史网络走势</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>历史网络走势</h1>
+        <p id="history-status">等待加载历史数据...</p>
+      </header>
+
+      <nav class="top-nav">
+        <a class="nav-link" href="/realtime">实时数据</a>
+        <a class="nav-link active" href="/history">历史走势</a>
+      </nav>
+
+      <section class="card">
+        <div class="chart-toolbar">
+          <h2>eno1 历史查询</h2>
+          <div class="toolbar-controls">
+            <label for="history-range">时间范围</label>
+            <select id="history-range">
+              <option value="1h">近 1 小时</option>
+              <option value="6h">近 6 小时</option>
+              <option value="24h" selected>近 24 小时</option>
+              <option value="7d">近 7 天</option>
+              <option value="14d">近 14 天</option>
+            </select>
+            <button id="load-history-btn" type="button">查询并加载</button>
+          </div>
+        </div>
+
+        <div class="chart-fixed-grid">
+          <div class="chart-fixed-panel">
+            <h3>历史流量走势图（MB/采样间隔）</h3>
+            <div class="fixed-legend" aria-label="图例">
+              <span class="legend-item"><i class="legend-dot rx"></i>接收</span>
+              <span class="legend-item"><i class="legend-dot tx"></i>发送</span>
+              <span class="legend-item"><i class="legend-dot total"></i>总量</span>
+            </div>
+            <div id="hist-traffic-chart" class="plot-box"></div>
+            <div id="hist-traffic-tooltip" class="plot-tooltip" aria-live="polite"></div>
+          </div>
+          <div class="chart-fixed-panel">
+            <h3>历史速率走势图（Mbps）</h3>
+            <div class="fixed-legend" aria-label="图例">
+              <span class="legend-item"><i class="legend-dot rx"></i>接收</span>
+              <span class="legend-item"><i class="legend-dot tx"></i>发送</span>
+              <span class="legend-item"><i class="legend-dot total"></i>总量</span>
+            </div>
+            <div id="hist-rate-chart" class="plot-box"></div>
+            <div id="hist-rate-tooltip" class="plot-tooltip" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css" />
+    <script src="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"></script>
+    <script src="{{ url_for('static', filename='history.js') }}"></script>
+  </body>
+</html>

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>实时网络监测</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>实时网络监测</h1>
+        <p id="last-updated">等待首帧数据...</p>
+      </header>
+
+      <nav class="top-nav">
+        <a class="nav-link active" href="/realtime">实时数据</a>
+        <a class="nav-link" href="/history">历史走势</a>
+      </nav>
+
+      <section class="card-grid">
+        <article class="card">
+          <h2>主机</h2>
+          <ul>
+            <li>主机名：<strong id="hostname">-</strong></li>
+            <li>IP：<strong id="host-ip">-</strong></li>
+            <li>运行时长：<strong id="uptime">-</strong></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h2>TCP 状态</h2>
+          <ul>
+            <li>总连接：<strong id="tcp-total">0</strong></li>
+            <li>ESTABLISHED：<strong id="tcp-established">0</strong></li>
+            <li>LISTEN：<strong id="tcp-listen">0</strong></li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h2>eno1 详情</h2>
+          <ul>
+            <li>链路状态：<strong id="eno1-operstate">-</strong></li>
+            <li>速率/双工：<strong id="eno1-link">-</strong></li>
+            <li>MTU：<strong id="eno1-mtu">-</strong></li>
+            <li>错误/丢包：<strong id="eno1-errors">-</strong></li>
+          </ul>
+        </article>
+      </section>
+
+      <section class="card">
+        <h2>实时态势（eno1）</h2>
+        <div class="chart-fixed-grid">
+          <div class="chart-fixed-panel">
+            <h3>流量态势图（MB/采样间隔）</h3>
+            <div class="fixed-legend" aria-label="图例">
+              <span class="legend-item"><i class="legend-dot rx"></i>接收</span>
+              <span class="legend-item"><i class="legend-dot tx"></i>发送</span>
+              <span class="legend-item"><i class="legend-dot total"></i>总量</span>
+            </div>
+            <div id="rt-traffic-chart" class="plot-box"></div>
+            <div id="rt-traffic-tooltip" class="plot-tooltip" aria-live="polite"></div>
+          </div>
+          <div class="chart-fixed-panel">
+            <h3>速率态势图（Mbps）</h3>
+            <div class="fixed-legend" aria-label="图例">
+              <span class="legend-item"><i class="legend-dot rx"></i>接收</span>
+              <span class="legend-item"><i class="legend-dot tx"></i>发送</span>
+              <span class="legend-item"><i class="legend-dot total"></i>总量</span>
+            </div>
+            <div id="rt-rate-chart" class="plot-box"></div>
+            <div id="rt-rate-tooltip" class="plot-tooltip" aria-live="polite"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css" />
+    <script src="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"></script>
+    <script src="{{ url_for('static', filename='realtime.js') }}"></script>
+  </body>
+</html>

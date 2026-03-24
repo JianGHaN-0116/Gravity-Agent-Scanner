@@ -1,0 +1,43 @@
+# 服务端配置 (直接写在顶层，不需要 [common])
+serverAddr = "101.43.125.49"      # 服务端公网 IP
+serverPort = 7000                 # 服务端监听端口
+auth.method = "token"             # 必须显式声明验证方式
+auth.token = "mlnba@4090"         # 与服务端保持一致
+
+
+
+
+transport.tls.enable = false
+
+
+# agent 穿透
+[[proxies]]
+name = "agent"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8080
+remotePort = 8081
+
+# scanner 穿透
+[[proxies]]
+name = "scanner"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 3000
+remotePort = 8082
+
+# db 穿透
+[[proxies]]
+name = "db"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 5055
+remotePort = 8083
+
+# network dashboard 穿透
+[[proxies]]
+name = "network"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 7077
+remotePort = 8084

@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>服务控制台</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, "Segoe UI", Arial, sans-serif;
+      background: radial-gradient(circle at 8% -20%, #e8f3ff 0%, #d9ecff 38%, #f2f8ff 100%);
+      color: #0f2f52;
+      min-height: 100vh;
+    }
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 22px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+      padding: 14px 16px;
+      border: 1px solid #96c4ee;
+      background: rgba(255, 255, 255, 0.96);
+      border-radius: 14px;
+      backdrop-filter: blur(4px);
+      box-shadow: 0 10px 22px rgba(76, 140, 204, 0.22);
+    }
+    .title {
+      margin: 0;
+      font-size: 30px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .subtitle {
+      margin: 6px 0 0;
+      color: #2f5f8f;
+      font-size: 14px;
+    }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(100px, auto));
+      gap: 8px;
+      align-items: center;
+    }
+    .chip {
+      min-height: 48px;
+      border-radius: 10px;
+      border: 1px solid #a9cff2;
+      background: #ffffff;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+    .chip-label {
+      font-size: 12px;
+      color: #376392;
+    }
+    .chip-value {
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1.1;
+      margin-top: 1px;
+    }
+    .chip-running .chip-value { color: #0a7b41; }
+    .chip-stopped .chip-value { color: #b4232a; }
+    .chip-total .chip-value { color: #0f2f52; }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.96);
+      border: 1px solid #9fcaf0;
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 10px 24px rgba(88, 148, 210, 0.22);
+    }
+    .grid > .card:last-child:nth-child(odd) {
+      grid-column: 1 / -1;
+      width: min(78%, 920px);
+      justify-self: center;
+    }
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .name {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 650;
+    }
+    .meta-row {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 4px;
+      margin-bottom: 8px;
+      padding: 8px 9px;
+      border-radius: 9px;
+      border: 1px solid #b9d8f7;
+      background: #f9fcff;
+    }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    .status-running {
+      color: #0a6f3d;
+      border-color: #75d6a4;
+      background: #ddf8e9;
+    }
+    .status-running .status-dot { background: #14a35c; }
+    .status-stopped,
+    .status-exited {
+      color: #a8242d;
+      border-color: #eba0a6;
+      background: #ffe8ea;
+    }
+    .status-stopped .status-dot,
+    .status-exited .status-dot { background: #d94852; }
+    .meta {
+      font-size: 13px;
+      color: #2d5b88;
+      margin: 0;
+      word-break: break-word;
+    }
+    .meta a {
+      color: #0c68be;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .meta a:hover { text-decoration: underline; }
+    .cmd {
+      margin: 8px 0 10px;
+      font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: #154e82;
+      background: #edf6ff;
+      border: 1px solid #b6d8f8;
+      border-radius: 8px;
+      padding: 8px;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .cmd-label {
+      font-size: 12px;
+      color: #2f5f8f;
+      margin-bottom: 5px;
+      font-weight: 600;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    button, .btn-link {
+      padding: 7px 11px;
+      border-radius: 8px;
+      border: 1px solid #7eb9eb;
+      background: #dcefff;
+      color: #114a7e;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    button:hover, .btn-link:hover {
+      background: #c9e6ff;
+      border-color: #63a8e1;
+    }
+    .btn-stop {
+      border-color: #e78f95;
+      background: #ffdfe2;
+      color: #a61f28;
+    }
+    .btn-stop:hover {
+      background: #ffcfd4;
+      border-color: #dc7680;
+    }
+    .log-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: #2f5f8f;
+      font-weight: 600;
+    }
+    .logs {
+      background: #eef7ff;
+      border: 1px solid #b6d8f8;
+      border-radius: 10px;
+      height: 320px;
+      overflow: auto;
+      padding: 10px;
+      font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #124d82;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .logs.empty { color: #4d77a1; }
+
+    body[data-theme="dark"] {
+      background: radial-gradient(circle at 18% -10%, #213554 0%, #121e33 45%, #0b1525 100%);
+      color: #dbe7ff;
+    }
+    body[data-theme="dark"] .header {
+      border-color: #355a86;
+      background: rgba(16, 28, 47, 0.9);
+      box-shadow: 0 10px 22px rgba(2, 8, 23, 0.38);
+    }
+    body[data-theme="dark"] .subtitle,
+    body[data-theme="dark"] .chip-label,
+    body[data-theme="dark"] .meta,
+    body[data-theme="dark"] .cmd-label,
+    body[data-theme="dark"] .log-head { color: #9db3d9; }
+    body[data-theme="dark"] .chip {
+      border-color: #40618e;
+      background: #14253f;
+    }
+    body[data-theme="dark"] .chip-running .chip-value { color: #88e8ac; }
+    body[data-theme="dark"] .chip-stopped .chip-value { color: #ff9ca5; }
+    body[data-theme="dark"] .chip-total .chip-value { color: #dbe7ff; }
+    body[data-theme="dark"] .card {
+      background: rgba(16, 28, 47, 0.92);
+      border-color: #3f628f;
+      box-shadow: 0 12px 24px rgba(2, 8, 23, 0.36);
+    }
+    body[data-theme="dark"] .meta-row {
+      border-color: #36557f;
+      background: #13243d;
+    }
+    body[data-theme="dark"] .status-running {
+      color: #96f7b7;
+      border-color: rgba(88, 226, 131, 0.35);
+      background: rgba(32, 107, 53, 0.2);
+    }
+    body[data-theme="dark"] .status-running .status-dot { background: #58e283; }
+    body[data-theme="dark"] .status-stopped,
+    body[data-theme="dark"] .status-exited {
+      color: #ffb4b4;
+      border-color: rgba(239, 112, 112, 0.35);
+      background: rgba(122, 31, 31, 0.22);
+    }
+    body[data-theme="dark"] .status-stopped .status-dot,
+    body[data-theme="dark"] .status-exited .status-dot { background: #ff6f6f; }
+    body[data-theme="dark"] .meta a { color: #8ec5ff; }
+    body[data-theme="dark"] .cmd {
+      color: #9cc3ff;
+      background: #101b2f;
+      border-color: #3c608d;
+    }
+    body[data-theme="dark"] button,
+    body[data-theme="dark"] .btn-link {
+      border-color: #4f79ab;
+      background: #1b2f4f;
+      color: #dce9ff;
+    }
+    body[data-theme="dark"] button:hover,
+    body[data-theme="dark"] .btn-link:hover {
+      background: #27446e;
+      border-color: #5d89bd;
+    }
+    body[data-theme="dark"] .btn-stop {
+      border-color: #a85a62;
+      background: #4a1f25;
+      color: #ffb9c0;
+    }
+    body[data-theme="dark"] .btn-stop:hover {
+      background: #5c252d;
+      border-color: #be7279;
+    }
+    body[data-theme="dark"] .logs {
+      background: #0f1b2f;
+      border-color: #3f628f;
+      color: #cbf1d0;
+    }
+    body[data-theme="dark"] .logs.empty { color: #89a0c4; }
+    @media (max-width: 980px) {
+      .summary { width: 100%; grid-template-columns: repeat(3, 1fr); }
+      .toolbar { width: 100%; }
+      .toolbar button, .toolbar .btn-link { flex: 1; }
+      .grid { grid-template-columns: 1fr; }
+      .grid > .card:last-child:nth-child(odd) {
+        grid-column: auto;
+        width: 100%;
+      }
+    }
+    @media (max-width: 720px) {
+      .container { padding: 14px; }
+      .header { padding: 12px; }
+      .title { font-size: 24px; }
+      .grid { grid-template-columns: 1fr; }
+      .summary { grid-template-columns: repeat(3, minmax(60px, 1fr)); }
+      .logs { height: 240px; }
+      .actions button,
+      .actions .btn-link { flex: 1; }
+    }
+  </style>
+  <script>
+    const logCursors = {};
+
+    function applyTheme(theme) {
+      document.body.setAttribute("data-theme", theme);
+      const btn = document.getElementById("theme-toggle");
+      if (btn) {
+        btn.textContent = theme === "dark" ? "切换亮色" : "切换暗色";
+      }
+      localStorage.setItem("cli-ui-theme", theme);
+    }
+
+    function initTheme() {
+      const saved = localStorage.getItem("cli-ui-theme");
+      const theme = saved === "dark" ? "dark" : "light";
+      applyTheme(theme);
+    }
+
+    function statusClass(status) {
+      if (status.startsWith("running")) return "status-running";
+      if (status.startsWith("exited")) return "status-exited";
+      return "status-stopped";
+    }
+
+    function appendLogLine(key, text) {
+      const logBox = document.getElementById(`log-${key}`);
+      if (!logBox) return;
+      if (logBox.classList.contains("empty")) {
+        logBox.textContent = "";
+        logBox.classList.remove("empty");
+      }
+      logBox.textContent += text + "\n";
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    async function pollLogsForService(key) {
+      const from = logCursors[key] || 0;
+      const res = await fetch(`/api/logs/${key}?from=${from}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if ((data.start || 0) < from) {
+        const logBox = document.getElementById(`log-${key}`);
+        if (logBox) {
+          logBox.textContent = "";
+          logBox.classList.add("empty");
+        }
+      }
+      for (const line of data.lines || []) {
+        appendLogLine(key, line);
+      }
+      logCursors[key] = data.next || 0;
+    }
+
+    async function pollLogs() {
+      const services = document.querySelectorAll("[data-service-key]");
+      for (const el of services) {
+        const key = el.dataset.serviceKey;
+        try {
+          await pollLogsForService(key);
+        } catch (_) {}
+      }
+    }
+
+    async function postAction(url) {
+      await fetch(url, { method: "POST" });
+      await refreshStatus();
+      await pollLogs();
+    }
+
+    function bindActions() {
+      document.querySelectorAll("[data-action]").forEach((el) => {
+        el.addEventListener("click", async (e) => {
+          e.preventDefault();
+          const action = el.dataset.action;
+          if (!action) return;
+          try {
+            await postAction(action);
+          } catch (_) {}
+        });
+      });
+
+      const toggle = document.getElementById("theme-toggle");
+      if (toggle) {
+        toggle.addEventListener("click", () => {
+          const current = document.body.getAttribute("data-theme") === "dark" ? "dark" : "light";
+          applyTheme(current === "dark" ? "light" : "dark");
+        });
+      }
+    }
+
+    async function refreshStatus() {
+      const res = await fetch("/api/services");
+      const data = await res.json();
+      let runningCount = 0;
+      let stoppedCount = 0;
+      for (const svc of data.services) {
+        const statusEl = document.getElementById(`status-${svc.key}`);
+        const pidEl = document.getElementById(`pid-${svc.key}`);
+        if (statusEl) {
+          statusEl.className = `status ${statusClass(svc.status)}`;
+          statusEl.querySelector(".status-text").textContent = svc.status;
+        }
+        if (pidEl) {
+          pidEl.textContent = svc.pid ? `PID: ${svc.pid}` : "PID: -";
+        }
+
+        if (svc.status.startsWith("running")) {
+          runningCount += 1;
+        } else {
+          stoppedCount += 1;
+        }
+      }
+
+      const runningEl = document.getElementById("running-count");
+      const stoppedEl = document.getElementById("stopped-count");
+      const totalEl = document.getElementById("total-count");
+      if (runningEl) runningEl.textContent = String(runningCount);
+      if (stoppedEl) stoppedEl.textContent = String(stoppedCount);
+      if (totalEl) totalEl.textContent = String(data.services.length || 0);
+    }
+
+    setInterval(refreshStatus, 2000);
+    setInterval(pollLogs, 1200);
+    window.addEventListener("DOMContentLoaded", () => {
+      initTheme();
+      bindActions();
+      refreshStatus();
+      pollLogs();
+    });
+  </script>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1 class="title">服务控制台</h1>
+        <p class="subtitle">统一管理 scanner / agent / network dashboard / dbui / frp，支持实时日志滚动</p>
+      </div>
+      <div class="summary">
+        <div class="chip chip-total">
+          <div class="chip-label">总服务</div>
+          <div class="chip-value" id="total-count">0</div>
+        </div>
+        <div class="chip chip-running">
+          <div class="chip-label">运行中</div>
+          <div class="chip-value" id="running-count">0</div>
+        </div>
+        <div class="chip chip-stopped">
+          <div class="chip-label">未运行</div>
+          <div class="chip-value" id="stopped-count">0</div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <button id="theme-toggle" type="button">切换暗色</button>
+        <button type="button" data-action="/start-all">全部启动</button>
+        <button type="button" data-action="/stop-all">全部停止</button>
+        <a class="btn-link" href="/download-logs">下载全部日志</a>
+      </div>
+    </div>
+
+    <div class="grid">
+      {% for svc in services %}
+      <section class="card" data-service-key="{{ svc.key }}">
+        <div class="card-top">
+          <h2 class="name">{{ svc.name }}</h2>
+          <span id="status-{{ svc.key }}" class="status {{ 'status-running' if svc.status.startswith('running') else ('status-exited' if svc.status.startswith('exited') else 'status-stopped') }}">
+            <span class="status-dot"></span>
+            <span class="status-text">{{ svc.status }}</span>
+          </span>
+        </div>
+
+        <div class="meta-row">
+          <p id="pid-{{ svc.key }}" class="meta">PID: {{ svc.pid if svc.pid else '-' }}</p>
+          <p class="meta">
+            地址：
+            {% if svc.url != '-' %}
+              <a href="{{ svc.url }}" target="_blank">{{ svc.url }}</a>
+            {% else %}
+              -
+            {% endif %}
+          </p>
+        </div>
+
+        <div class="cmd-label">启动命令</div>
+        <div class="cmd">{{ svc.command }}</div>
+
+        <div class="actions">
+          <button type="button" data-action="/start/{{ svc.key }}">启动</button>
+          <button class="btn-stop" type="button" data-action="/stop/{{ svc.key }}">停止</button>
+          <a class="btn-link" href="/download-log/{{ svc.key }}">下载日志</a>
+          {% if svc.url != '-' %}
+          <a class="btn-link" href="{{ svc.url }}" target="_blank">打开服务</a>
+          {% endif %}
+        </div>
+
+        <div class="log-head">
+          <span>实时日志</span>
+          <span>自动滚动</span>
+        </div>
+        <pre id="log-{{ svc.key }}" class="logs empty">等待日志输出...</pre>
+      </section>
+      {% endfor %}
+    </div>
+  </div>
+</body>
+</html>
