@@ -82,7 +82,7 @@ MAX_SCANNER_SCAN_PORTS = 64
 ensure_runtime_roots()
 
 # LLM 配置
-LLM_API_KEY  = "sk-cp-Kjf5d55fJBy7Vg9eMOysMUoKX8dhPQyKSwGwQNkSMJ6BuSdGzy7xwJVLhnCiRpiHSW1wCE2Pp12YRLVsHSjBgFrBvtmHjIyzUN6eg69XhgA-KNJWFY8855g"
+LLM_API_KEY  = "sk-cp-K*g"
 LLM_BASE_URL = "https://api.minimaxi.com/v1"
 LLM_MODEL    = "MiniMax-M2.5"
 
