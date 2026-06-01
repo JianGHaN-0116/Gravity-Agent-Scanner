@@ -259,8 +259,4 @@ rm /home/mlnba4090/final/data/batch_YOUR_BATCH_ID.db*
 - Entropy/IP: `Uncovering Structure in IPv6 Addresses`, IMC 2016
 - 6Sense: `Internet-Wide IPv6 Scanning and its Security Applications.`, USENIX Security 2024
 
-如果你把这个仓库当成"若干论文代码的合集"，会低估它。
 
-更准确的理解是：
-
-> 它是一个把 IPv6 地址挖掘研究成果包装成可运行扫描平台的系统工程仓库。
